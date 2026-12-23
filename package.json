@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "setup:mailcom": "node bin/setup-mailcom.mjs",
+    "setup:mailcom:browser": "node bin/setup-mailcom-browser.mjs",
     "setup:outlook": "node bin/setup-outlook.mjs",
     "test": "node --test"
   },

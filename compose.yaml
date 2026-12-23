@@ -16,6 +16,7 @@ services:
       - docker
     environment:
       - DATA_DIR=/data
+      - NODE_OPTIONS=--dns-result-order=ipv4first --no-network-family-autoselection
       - MAILCOM_EMAIL=${MAILCOM_EMAIL:?MAILCOM_EMAIL is required}
       - OUTLOOK_CLIENT_ID=${OUTLOOK_CLIENT_ID:?OUTLOOK_CLIENT_ID is required}
       - OUTLOOK_FOLDER_NAME=${OUTLOOK_FOLDER_NAME:-mailcom}

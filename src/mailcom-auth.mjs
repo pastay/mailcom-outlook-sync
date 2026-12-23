@@ -83,11 +83,100 @@ export function parseTotpForm(html, base) {
   return matches[0];
 }
 
-export async function obtainAndroidTokens({ email, password, readCode, fetchImpl = fetch }) {
-  if (!email || !password) throw new Error('Email and mail.com password are required');
+function safePageSummary(html, url) {
+  const titleMatch = String(html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+  const where = `${url.origin}${url.pathname}`;
+  return title ? `${where} ("${title}")` : where;
+}
+
+export function buildAndroidAuthorizeRequest({ email }) {
   const verifier = randomBytes(48).toString('base64url');
   const state = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const authorizeUrl = new URL('https://oauth2.mail.com/authorize');
+  authorizeUrl.search = new URLSearchParams({
+    client_id: ANDROID_CLIENT_ID,
+    redirect_uri: ANDROID_REDIRECT_URI,
+    response_type: 'code',
+    state,
+    code_challenge: challenge,
+    login_hint: email || '',
+    code_challenge_method: 'S256',
+  }).toString();
+  return { authorizeUrl: authorizeUrl.toString(), verifier, state };
+}
+
+export function extractAuthCode(callbackInput, expectedState) {
+  const raw = String(callbackInput ?? '').trim();
+  if (!raw) throw new Error('Callback URL or authorization code is required');
+  if (!raw.includes('://')) {
+    return raw.replace(/^code=/, '').trim();
+  }
+  const callback = new URL(raw);
+  const expected = new URL(ANDROID_REDIRECT_URI);
+  if (callback.protocol !== expected.protocol || callback.host !== expected.host || callback.pathname !== expected.pathname) {
+    throw new Error(`Unexpected OAuth callback URI: ${callback.protocol}//${callback.host}${callback.pathname}`);
+  }
+  if (expectedState && callback.searchParams.get('state') !== expectedState) {
+    throw new Error('OAuth state mismatch');
+  }
+  const code = callback.searchParams.get('code');
+  if (!code) throw new Error('OAuth code was missing from callback URL');
+  return code;
+}
+
+export async function exchangeAndroidAuthCode({ code, verifier, fetchImpl = fetch }) {
+  const tokenResponse = await fetchImpl('https://oauth2.mail.com/token', {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      Authorization: DEFAULT_ANDROID_OAUTH_BASIC_AUTH,
+      Accept: '*/*',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: ANDROID_REDIRECT_URI,
+      client_id: ANDROID_CLIENT_ID,
+      code_verifier: verifier,
+    }),
+  });
+  const token = await tokenResponse.json().catch(() => ({}));
+  if (!tokenResponse.ok || !token.access_token || !token.refresh_token) {
+    const errText = token.error_description || token.error || `HTTP ${tokenResponse.status}`;
+    throw new Error(`OAuth token exchange failed: ${errText}`);
+  }
+  return token;
+}
+
+export async function saveMailcomTokenSession({ email, token, sessionDir, fetchImpl = fetch }) {
+  await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+  await chmod(sessionDir, 0o700).catch(() => {});
+  const store = new FileSessionStore(sessionDir);
+  const now = Date.now();
+  await store.save(email, {
+    accessToken: token.access_token,
+    refreshToken: token.refresh_token,
+    accountEmail: email.toLowerCase(),
+    createdAt: now,
+    updatedAt: now,
+    ...(token.expires_in ? { expiresAt: now + token.expires_in * 1000 } : {}),
+  });
+  try {
+    const client = new MailComClient({ email, sessionDir, fetch: createSdkFetch(fetchImpl) });
+    await client.auth.login();
+    await client.folders.list();
+  } catch {
+    await store.delete(email);
+    throw new Error('The new OAuth session could not access the mail.com mailbox');
+  }
+}
+
+export async function obtainAndroidTokens({ email, password, readCode, fetchImpl = fetch }) {
+  if (!email || !password) throw new Error('Email and mail.com password are required');
+  const { authorizeUrl, verifier, state } = buildAndroidAuthorizeRequest({ email });
   const cookies = new CookieJar();
 
   async function request(url, init = {}) {
@@ -101,17 +190,6 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
     cookies.absorb(response, target);
     return response;
   }
-
-  const authorizeUrl = new URL('https://oauth2.mail.com/authorize');
-  authorizeUrl.search = new URLSearchParams({
-    client_id: ANDROID_CLIENT_ID,
-    redirect_uri: ANDROID_REDIRECT_URI,
-    response_type: 'code',
-    state,
-    code_challenge: challenge,
-    login_hint: email,
-    code_challenge_method: 'S256',
-  }).toString();
 
   const authorization = await request(authorizeUrl);
   const loginAppUrl = location(authorization, authorizeUrl, 'OAuth authorization');
@@ -164,7 +242,8 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
     try {
       totp = parseTotpForm(html, next);
     } catch {
-      throw new Error(codeAttempts ? 'Unsupported page after two-factor submission' : 'Unsupported two-factor challenge');
+      const summary = safePageSummary(html, next);
+      throw new Error(codeAttempts ? `Unsupported page after two-factor submission: ${summary}` : `Unsupported two-factor challenge: ${summary}`);
     }
     if (codeAttempts >= 3) throw new Error('Two-factor challenge did not complete after three codes');
     const action = new URL(totp.action, next);
@@ -188,57 +267,11 @@ export async function obtainAndroidTokens({ email, password, readCode, fetchImpl
   }
   const authcode = await request(next);
   const callback = location(authcode, next, 'OAuth code');
-  const expected = new URL(ANDROID_REDIRECT_URI);
-  if (callback.protocol !== expected.protocol || callback.host !== expected.host || callback.pathname !== expected.pathname) {
-    throw new Error('Unexpected OAuth callback');
-  }
-  if (callback.searchParams.get('state') !== state) throw new Error('OAuth state mismatch');
-  const code = callback.searchParams.get('code');
-  if (!code) throw new Error('OAuth code was missing');
-
-  const tokenResponse = await fetchImpl('https://oauth2.mail.com/token', {
-    method: 'POST',
-    redirect: 'manual',
-    headers: {
-      Authorization: DEFAULT_ANDROID_OAUTH_BASIC_AUTH,
-      Accept: '*/*',
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: ANDROID_REDIRECT_URI,
-      client_id: ANDROID_CLIENT_ID,
-      code_verifier: verifier,
-    }),
-  });
-  const token = await tokenResponse.json().catch(() => ({}));
-  if (!tokenResponse.ok || !token.access_token || !token.refresh_token) {
-    throw new Error('OAuth token exchange failed');
-  }
-  return token;
+  const code = extractAuthCode(callback.toString(), state);
+  return exchangeAndroidAuthCode({ code, verifier, fetchImpl });
 }
 
 export async function createMailcomSession({ email, password, sessionDir, readCode, fetchImpl = fetch }) {
   const token = await obtainAndroidTokens({ email, password, readCode, fetchImpl });
-  await mkdir(sessionDir, { recursive: true, mode: 0o700 });
-  await chmod(sessionDir, 0o700).catch(() => {});
-  const store = new FileSessionStore(sessionDir);
-  const now = Date.now();
-  await store.save(email, {
-    accessToken: token.access_token,
-    refreshToken: token.refresh_token,
-    accountEmail: email.toLowerCase(),
-    createdAt: now,
-    updatedAt: now,
-    ...(token.expires_in ? { expiresAt: now + token.expires_in * 1000 } : {}),
-  });
-  try {
-    const client = new MailComClient({ email, sessionDir, fetch: createSdkFetch(fetchImpl) });
-    await client.auth.login();
-    await client.folders.list();
-  } catch {
-    await store.delete(email);
-    throw new Error('The new OAuth session could not access the mail.com mailbox');
-  }
+  await saveMailcomTokenSession({ email, token, sessionDir, fetchImpl });
 }

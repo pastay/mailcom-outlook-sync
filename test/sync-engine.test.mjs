@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseAddressList } from '../src/graph-client.mjs';
+import { buildAndroidAuthorizeRequest, extractAuthCode } from '../src/mailcom-auth.mjs';
 import { StateStore } from '../src/state-store.mjs';
 import { SyncEngine, assertBatchSuccess } from '../src/sync-engine.mjs';
 
@@ -133,4 +134,16 @@ test('syncs mail.com read flag back to Outlook when Outlook did not change', asy
   await engine.runCycle();
   assert.deepEqual(calls.graphReadPatches, [['o1', true]]);
   assert.equal(store.get('m1').isRead, true);
+});
+
+test('buildAndroidAuthorizeRequest and extractAuthCode validate PKCE callback', () => {
+  const req = buildAndroidAuthorizeRequest({ email: 'user@mail.com' });
+  const url = new URL(req.authorizeUrl);
+  assert.equal(url.origin, 'https://oauth2.mail.com');
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(url.searchParams.get('login_hint'), 'user@mail.com');
+  const cb = `com.mail.androidmail.redirect://authorization_code_grant?code=abc123&state=${req.state}`;
+  assert.equal(extractAuthCode(cb, req.state), 'abc123');
+  assert.throws(() => extractAuthCode(cb, 'wrong-state'), /state mismatch/i);
+  assert.equal(extractAuthCode('code=xyz789', req.state), 'xyz789');
 });
