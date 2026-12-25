@@ -176,13 +176,30 @@ export class GraphClient {
     return created.id;
   }
 
+  async ensureChildFolder(parentFolderId, displayName) {
+    const encodedName = displayName.replaceAll("'", "''");
+    const list = await this.request(
+      `/me/mailFolders/${encodeURIComponent(parentFolderId)}/childFolders?$filter=displayName eq '${encodeURIComponent(encodedName)}'&$select=id,displayName`,
+    );
+    if (list?.value?.length) return list.value[0].id;
+    const created = await this.request(
+      `/me/mailFolders/${encodeURIComponent(parentFolderId)}/childFolders`,
+      { method: 'POST', json: { displayName } },
+    );
+    return created.id;
+  }
+
   async ensureStandardFolders(targetFolderName) {
     const [targetId, deletedId, archiveId] = await Promise.all([
       this.ensureFolder(targetFolderName),
       this.getWellKnownFolderId('deleteditems'),
       this.getWellKnownFolderId('archive'),
     ]);
-    return { targetId, deletedId, archiveId };
+    const [spamId, archiveChildId] = await Promise.all([
+      this.ensureChildFolder(targetId, 'Spam'),
+      this.ensureChildFolder(targetId, 'Archive'),
+    ]);
+    return { targetId, spamId, archiveChildId, deletedId, archiveId };
   }
 
   async createReceivedMessage({ folderId, mailcomId, from, to, cc, subject, htmlBody, receivedAtMs, isRead = false }) {

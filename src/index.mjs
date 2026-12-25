@@ -1,9 +1,12 @@
 import { MailComClient } from 'maildotcom-sdk';
 import { loadConfig, logEvent, sendAlert } from './config.mjs';
+import { installIpv4DnsCache } from './dns-ipv4.mjs';
 import { GraphClient } from './graph-client.mjs';
 import { createSdkFetch } from './sdk-fetch.mjs';
 import { StateStore } from './state-store.mjs';
 import { SyncEngine } from './sync-engine.mjs';
+
+installIpv4DnsCache();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

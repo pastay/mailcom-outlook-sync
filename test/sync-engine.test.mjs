@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
 import test from 'node:test';
+import { installIpv4DnsCache } from '../src/dns-ipv4.mjs';
 import { parseAddressList } from '../src/graph-client.mjs';
 import { buildAndroidAuthorizeRequest, extractAuthCode } from '../src/mailcom-auth.mjs';
 import { StateStore } from '../src/state-store.mjs';
@@ -11,28 +13,44 @@ function makeFakeDeps() {
     moved: [],
     markedRead: [],
     markedUnread: [],
+    markedSpam: [],
+    markedNotSpam: [],
     graphCreated: [],
     graphReadPatches: [],
     graphAttachments: [],
   };
-  const folders = { targetId: 'f-mailcom', deletedId: 'f-deleted', archiveId: 'f-archive' };
+  const folders = {
+    targetId: 'f-mailcom',
+    spamId: 'f-mailcom-spam',
+    archiveChildId: 'f-mailcom-archive',
+    deletedId: 'f-deleted',
+    archiveId: 'f-archive',
+  };
   const store = new StateStore('/tmp/nonexistent-test-state.json');
   store.save = async () => {};
   store.load = async () => store.state;
   store.setFolderIds(folders);
+
+  const folderMessages = {
+    INBOX: [],
+    SPAM: [],
+    ARCH: [],
+  };
 
   const mailcom = {
     auth: { login: async () => {} },
     folders: {
       list: async () => [
         { folderIdentifier: 'INBOX', attribute: { folderType: 'INBOX', folderName: 'Inbox' } },
+        { folderIdentifier: 'SPAM', attribute: { folderType: 'SPAM', folderName: 'Spam' } },
         { folderIdentifier: 'ARCH', attribute: { folderType: 'CUSTOM', folderName: 'Archive' } },
       ],
       create: async () => ({ folderIdentifier: 'ARCH' }),
     },
     mail: {
-      _messages: [],
-      listByFolder: async () => ({ mail: mailcom.mail._messages }),
+      _messages: folderMessages.INBOX,
+      _byFolder: folderMessages,
+      listByFolder: async (folderId) => ({ mail: folderMessages[folderId] || [] }),
       getBody: async (id) => `<p>body of ${id}</p>`,
     },
     attachments: {
@@ -44,6 +62,8 @@ function makeFakeDeps() {
       moveToFolder: async (id, folderId) => { calls.moved.push([id, folderId]); return { [id]: { status: 200 } }; },
       markRead: async (id) => { calls.markedRead.push(id); return { [id]: { status: 200 } }; },
       markUnread: async (id) => { calls.markedUnread.push(id); return { [id]: { status: 200 } }; },
+      markSpam: async (id) => { calls.markedSpam.push(id); return { [id]: { status: 200 } }; },
+      markNotSpam: async (id) => { calls.markedNotSpam.push(id); return { [id]: { status: 200 } }; },
     },
   };
 
@@ -88,7 +108,7 @@ test('assertBatchSuccess validates status code', () => {
 test('syncs new mail.com message to Outlook mailcom folder preserving alias To header', async () => {
   const { engine, mailcom, store, calls } = makeFakeDeps();
   await engine.init();
-  mailcom.mail._messages = [
+  mailcom.mail._byFolder.INBOX = [
     {
       attribute: { mailIdentifier: 'm1', internalDate: 1_700_000_000_000, read: false },
       mailHeader: { from: 'Sender <s@example.com>', to: ['myalias@email.com'], subject: 'Hello' },
@@ -105,9 +125,9 @@ test('syncs new mail.com message to Outlook mailcom folder preserving alias To h
 test('syncs Outlook delete -> mail.com moveToTrash and Outlook archive -> mail.com Archive', async () => {
   const { engine, graph, store, calls } = makeFakeDeps();
   await engine.init();
-  store.set('m-del', { outlookId: 'o-del', status: 'active', isRead: false });
-  store.set('m-arch', { outlookId: 'o-arch', status: 'active', isRead: false });
-  store.set('m-read', { outlookId: 'o-read', status: 'active', isRead: false });
+  store.set('m-del', { outlookId: 'o-del', status: 'active', isRead: false, sourceKind: 'inbox' });
+  store.set('m-arch', { outlookId: 'o-arch', status: 'active', isRead: false, sourceKind: 'inbox' });
+  store.set('m-read', { outlookId: 'o-read', status: 'active', isRead: false, sourceKind: 'inbox' });
 
   graph._states.set('o-del', { status: 200, parentFolderId: 'f-deleted', isRead: true });
   graph._states.set('o-arch', { status: 200, parentFolderId: 'f-archive', isRead: true });
@@ -118,22 +138,73 @@ test('syncs Outlook delete -> mail.com moveToTrash and Outlook archive -> mail.c
   assert.deepEqual(calls.moved, [['m-arch', 'ARCH']]);
   assert.deepEqual(calls.markedRead, ['m-read']);
   assert.equal(store.get('m-del').status, 'deleted');
-  assert.equal(store.get('m-arch').status, 'archived');
+  assert.equal(store.get('m-arch').status, 'active');
+  assert.equal(store.get('m-arch').sourceKind, 'archive');
   assert.equal(store.get('m-read').isRead, true);
+});
+
+test('syncs mail.com Spam and Archive to Outlook subfolders and handles spam moves', async () => {
+  const { engine, mailcom, graph, store, calls } = makeFakeDeps();
+  await engine.init();
+  mailcom.mail._byFolder.SPAM = [
+    { attribute: { mailIdentifier: 's1', internalDate: 1_700_000_000_000, read: false }, mailHeader: { subject: 'Spam' } },
+  ];
+  mailcom.mail._byFolder.ARCH = [
+    { attribute: { mailIdentifier: 'a1', internalDate: 1_700_000_000_000, read: true }, mailHeader: { subject: 'Arch' } },
+  ];
+  await engine.runCycle();
+  assert.equal(calls.graphCreated.length, 2);
+  assert.equal(calls.graphCreated[0].folderId, 'f-mailcom-spam');
+  assert.equal(calls.graphCreated[1].folderId, 'f-mailcom-archive');
+  assert.equal(store.get('s1').sourceKind, 'spam');
+  assert.equal(store.get('a1').sourceKind, 'archive');
+
+  // Move spam back to INBOX (Mailcom) and inbox mail into Spam
+  store.set('i1', { outlookId: 'o-i1', status: 'active', isRead: false, sourceKind: 'inbox' });
+  graph._states.set('out-s1', { status: 200, parentFolderId: 'f-mailcom', isRead: false });
+  graph._states.set('o-i1', { status: 200, parentFolderId: 'f-mailcom-spam', isRead: false });
+  await engine.runCycle();
+  assert.deepEqual(calls.markedNotSpam, ['s1']);
+  assert.deepEqual(calls.markedSpam, ['i1']);
+  assert.equal(store.get('s1').sourceKind, 'inbox');
+  assert.equal(store.get('i1').sourceKind, 'spam');
 });
 
 test('syncs mail.com read flag back to Outlook when Outlook did not change', async () => {
   const { engine, mailcom, graph, store, calls } = makeFakeDeps();
   await engine.init();
-  store.set('m1', { outlookId: 'o1', status: 'active', isRead: false });
+  store.set('m1', { outlookId: 'o1', status: 'active', isRead: false, sourceKind: 'inbox' });
   graph._states.set('o1', { status: 200, parentFolderId: 'f-mailcom', isRead: false });
-  mailcom.mail._messages = [
+  mailcom.mail._byFolder.INBOX = [
     { attribute: { mailIdentifier: 'm1', internalDate: 1_700_000_000_000, read: true }, mailHeader: {} },
   ];
 
   await engine.runCycle();
   assert.deepEqual(calls.graphReadPatches, [['o1', true]]);
   assert.equal(store.get('m1').isRead, true);
+});
+
+test('installIpv4DnsCache forces family 4 and caches lookups', async () => {
+  let lookups = 0;
+  let seenFamily;
+  const controller = installIpv4DnsCache({
+    ttlMs: 60_000,
+    lookupImpl: (host, opts, cb) => {
+      lookups++;
+      seenFamily = opts.family;
+      cb(null, opts.all ? [{ address: '1.2.3.4', family: 4 }] : '1.2.3.4', 4);
+    },
+  });
+  try {
+    const first = await new Promise((resolve, reject) => dns.lookup('example.com', { all: true }, (e, a) => e ? reject(e) : resolve(a)));
+    const second = await new Promise((resolve, reject) => dns.lookup('example.com', { all: true }, (e, a) => e ? reject(e) : resolve(a)));
+    assert.equal(seenFamily, 4);
+    assert.equal(lookups, 1);
+    assert.deepEqual(first, [{ address: '1.2.3.4', family: 4 }]);
+    assert.deepEqual(second, [{ address: '1.2.3.4', family: 4 }]);
+  } finally {
+    controller.restore();
+  }
 });
 
 test('buildAndroidAuthorizeRequest and extractAuthCode validate PKCE callback', () => {

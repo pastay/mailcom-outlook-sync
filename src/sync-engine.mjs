@@ -31,7 +31,8 @@ export class SyncEngine {
     this.folders = null;
     this.mailcomArchiveFolderId = null;
     this.mailcomInboxFolderId = null;
-    this.monitoredFolderIds = [];
+    this.mailcomSpamFolderId = null;
+    this.monitoredSources = [];
   }
 
   async init() {
@@ -49,8 +50,9 @@ export class SyncEngine {
     await this.stateStore.save();
     logEvent('info', 'sync-initialized', {
       outlookFolder: this.config.outlookFolderName,
+      outlookSubfolders: ['Spam', 'Archive'],
       mailcomArchiveFolder: this.config.mailcomArchiveFolderName,
-      monitoredFolders: this.monitoredFolderIds.length,
+      monitoredFolders: this.monitoredSources.length,
     });
   }
 
@@ -59,6 +61,9 @@ export class SyncEngine {
     const inbox = rawFolders.find((f) => f.attribute?.folderType?.toUpperCase() === 'INBOX');
     if (!inbox) throw new Error('mail.com INBOX folder not found');
     this.mailcomInboxFolderId = inbox.folderIdentifier;
+
+    const spam = rawFolders.find((f) => f.attribute?.folderType?.toUpperCase() === 'SPAM');
+    this.mailcomSpamFolderId = spam?.folderIdentifier || null;
 
     let archive = rawFolders.find((f) => {
       const name = String(f.attribute?.folderName || f.attribute?.folderFullname || '').trim().toLowerCase();
@@ -70,23 +75,32 @@ export class SyncEngine {
     }
     this.mailcomArchiveFolderId = archive.folderIdentifier;
 
-    const monitored = [this.mailcomInboxFolderId];
+    const sources = [
+      { folderId: this.mailcomInboxFolderId, kind: 'inbox', outlookFolderId: this.folders.targetId },
+    ];
+    if (this.mailcomSpamFolderId && this.folders.spamId) {
+      sources.push({ folderId: this.mailcomSpamFolderId, kind: 'spam', outlookFolderId: this.folders.spamId });
+    }
+    if (this.mailcomArchiveFolderId && this.folders.archiveChildId) {
+      sources.push({ folderId: this.mailcomArchiveFolderId, kind: 'archive', outlookFolderId: this.folders.archiveChildId });
+    }
     if (this.config.includeCustomFolders) {
       for (const f of rawFolders) {
         const type = f.attribute?.folderType?.toUpperCase() || '';
         if (f.folderIdentifier === this.mailcomInboxFolderId) continue;
         if (f.folderIdentifier === this.mailcomArchiveFolderId) continue;
+        if (f.folderIdentifier === this.mailcomSpamFolderId) continue;
         if (EXCLUDED_FOLDER_TYPES.has(type)) continue;
-        monitored.push(f.folderIdentifier);
+        sources.push({ folderId: f.folderIdentifier, kind: 'inbox', outlookFolderId: this.folders.targetId });
       }
     }
-    this.monitoredFolderIds = monitored;
+    this.monitoredSources = sources;
   }
 
   async runCycle() {
     let dirty = false;
 
-    // 1. Pull Outlook -> mail.com changes first (deletes, archives, read flags)
+    // 1. Pull Outlook -> mail.com changes first (deletes, archives, spam moves, read flags)
     const outlookChangedIds = new Set();
     dirty = (await this.syncFromOutlook(outlookChangedIds)) || dirty;
 
@@ -105,6 +119,7 @@ export class SyncEngine {
     for (const item of active) {
       const remote = states.get(item.outlookId);
       if (!remote) continue;
+      const currentKind = item.sourceKind || 'inbox';
 
       if (remote.status === 404) {
         if (this.config.trashOnOutlookHardDelete) {
@@ -126,15 +141,53 @@ export class SyncEngine {
         continue;
       }
 
-      if (remote.parentFolderId === this.folders.archiveId) {
+      const movedToArchive = remote.parentFolderId === this.folders.archiveId
+        || (this.folders.archiveChildId && remote.parentFolderId === this.folders.archiveChildId);
+      if (movedToArchive && currentKind !== 'archive') {
         assertBatchSuccess(
           await this.mailcom.actions.moveToFolder(item.mailcomId, this.mailcomArchiveFolderId),
           item.mailcomId,
         );
-        this.stateStore.set(item.mailcomId, { ...item, status: 'archived', isRead: remote.isRead });
+        this.stateStore.set(item.mailcomId, {
+          ...item,
+          sourceKind: 'archive',
+          sourceFolderId: this.mailcomArchiveFolderId,
+          status: 'active',
+          isRead: remote.isRead,
+        });
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
         logEvent('info', 'synced-archive-both', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        continue;
+      }
+
+      if (this.folders.spamId && remote.parentFolderId === this.folders.spamId && currentKind !== 'spam') {
+        assertBatchSuccess(await this.mailcom.actions.markSpam(item.mailcomId), item.mailcomId);
+        this.stateStore.set(item.mailcomId, {
+          ...item,
+          sourceKind: 'spam',
+          sourceFolderId: this.mailcomSpamFolderId,
+          status: 'active',
+          isRead: remote.isRead,
+        });
+        outlookChangedIds.add(item.mailcomId);
+        dirty = true;
+        logEvent('info', 'synced-move-to-spam', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        continue;
+      }
+
+      if (remote.parentFolderId === this.folders.targetId && currentKind === 'spam') {
+        assertBatchSuccess(await this.mailcom.actions.markNotSpam(item.mailcomId), item.mailcomId);
+        this.stateStore.set(item.mailcomId, {
+          ...item,
+          sourceKind: 'inbox',
+          sourceFolderId: this.mailcomInboxFolderId,
+          status: 'active',
+          isRead: remote.isRead,
+        });
+        outlookChangedIds.add(item.mailcomId);
+        dirty = true;
+        logEvent('info', 'synced-not-spam-to-inbox', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
         continue;
       }
 
@@ -164,8 +217,8 @@ export class SyncEngine {
     let maxSeen = this.stateStore.getLastPollAt();
     let dirty = false;
 
-    for (const folderId of this.monitoredFolderIds) {
-      const response = await this.mailcom.mail.listByFolder(folderId, {
+    for (const source of this.monitoredSources) {
+      const response = await this.mailcom.mail.listByFolder(source.folderId, {
         amount: 50,
         orderBy: 'INTERNALDATE desc',
         format: 'messages',
@@ -195,7 +248,7 @@ export class SyncEngine {
         const htmlBody = await this.mailcom.mail.getBody(mailcomId, { format: 'html', markRead: false });
         const header = message.mailHeader || {};
         const created = await this.graph.createReceivedMessage({
-          folderId: this.folders.targetId,
+          folderId: source.outlookFolderId,
           mailcomId,
           from: header.from,
           to: header.to,
@@ -230,12 +283,14 @@ export class SyncEngine {
           outlookId: created.id,
           status: 'active',
           isRead: msgRead,
-          sourceFolderId: folderId,
+          sourceKind: source.kind,
+          sourceFolderId: source.folderId,
         });
         if (msgTime > maxSeen) maxSeen = msgTime;
         dirty = true;
         logEvent('info', 'synced-new-mail', {
           mailcomIdPrefix: mailcomId.slice(0, 8),
+          source: source.kind,
           attachments: attachments.length,
         });
       }
