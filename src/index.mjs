@@ -1,5 +1,5 @@
 import { MailComClient } from 'maildotcom-sdk';
-import { loadConfig, logEvent, sendAlert } from './config.mjs';
+import { loadConfig, loadOptionalEnvFile, logEvent, sendAlert } from './config.mjs';
 import { installIpv4DnsCache } from './dns-ipv4.mjs';
 import { GraphClient } from './graph-client.mjs';
 import { createSdkFetch } from './sdk-fetch.mjs';
@@ -12,6 +12,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
   process.umask(0o077);
+  if (loadOptionalEnvFile()) {
+    logEvent('info', 'env-file-loaded', { path: `${process.env.DATA_DIR || '/data'}/.env` });
+  }
   const config = loadConfig();
   const mailcom = new MailComClient({
     email: config.mailcomEmail,

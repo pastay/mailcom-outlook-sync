@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { loadOptionalEnvFile } from '../src/config.mjs';
 import { installIpv4DnsCache } from '../src/dns-ipv4.mjs';
 import { parseAddressList } from '../src/graph-client.mjs';
 import { buildAndroidAuthorizeRequest, extractAuthCode } from '../src/mailcom-auth.mjs';
@@ -225,4 +229,21 @@ test('buildAndroidAuthorizeRequest and extractAuthCode validate PKCE callback', 
   assert.equal(extractAuthCode(cb, req.state), 'abc123');
   assert.throws(() => extractAuthCode(cb, 'wrong-state'), /state mismatch/i);
   assert.equal(extractAuthCode('code=xyz789', req.state), 'xyz789');
+});
+
+test('loadOptionalEnvFile loads /data/.env without overriding existing env', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mos-env-test-'));
+  try {
+    writeFileSync(join(dir, '.env'), 'MOS_TEST_A=from_file\nMOS_TEST_B=from_file\n');
+    process.env.MOS_TEST_A = 'from_env';
+    delete process.env.MOS_TEST_B;
+    assert.equal(loadOptionalEnvFile(dir), true);
+    assert.equal(process.env.MOS_TEST_A, 'from_env');
+    assert.equal(process.env.MOS_TEST_B, 'from_file');
+    assert.equal(loadOptionalEnvFile(join(dir, 'missing')), false);
+  } finally {
+    delete process.env.MOS_TEST_A;
+    delete process.env.MOS_TEST_B;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

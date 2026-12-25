@@ -1,7 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+
+export function loadOptionalEnvFile(dataDir = process.env.DATA_DIR || '/data') {
+  const envPath = join(dataDir, '.env');
+  if (!existsSync(envPath)) return false;
+  // Node.js 22 native loader; does not override already-set process.env keys.
+  process.loadEnvFile(envPath);
+  return true;
+}
 
 export const APP_VERSION = (() => {
   try {
