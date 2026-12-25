@@ -1,9 +1,8 @@
 services:
   mailcom-outlook-sync:
-    image: ${IMAGE:-ghcr.io/pastay/mailcom-outlook-sync:latest}
+    image: ghcr.io/pastay/mailcom-outlook-sync:latest
     container_name: mailcom-outlook-sync
     restart: unless-stopped
-    user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs:
       - /tmp
@@ -12,24 +11,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 192m
-    networks:
-      - docker
-    environment:
-      - DATA_DIR=/data
-      - NODE_OPTIONS=--dns-result-order=ipv4first --no-network-family-autoselection
-      - MAILCOM_EMAIL=${MAILCOM_EMAIL:?MAILCOM_EMAIL is required}
-      - OUTLOOK_CLIENT_ID=${OUTLOOK_CLIENT_ID:?OUTLOOK_CLIENT_ID is required}
-      - OUTLOOK_FOLDER_NAME=${OUTLOOK_FOLDER_NAME:-mailcom}
-      - MAILCOM_ARCHIVE_FOLDER_NAME=${MAILCOM_ARCHIVE_FOLDER_NAME:-Archive}
-      - SYNC_INTERVAL_SEC=${SYNC_INTERVAL_SEC:-15}
-      - LOOKBACK_SEC=${LOOKBACK_SEC:-120}
-      - INCLUDE_CUSTOM_FOLDERS=${INCLUDE_CUSTOM_FOLDERS:-0}
-      - INITIAL_LOOKBACK_HOURS=${INITIAL_LOOKBACK_HOURS:-24}
-      - TRASH_ON_OUTLOOK_HARD_DELETE=${TRASH_ON_OUTLOOK_HARD_DELETE:-1}
-      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+    env_file:
+      - .env
     volumes:
-      - ${DATA_DIR:-/opt/mailcom-outlook-sync/data}:/data
-
-networks:
-  docker:
-    external: true
+      - ./data:/data
