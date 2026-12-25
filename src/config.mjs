@@ -1,6 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+
+export const APP_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.0';
+  } catch {
+    return '0.2.0';
+  }
+})();
 
 export function normalizeEmail(value) {
   const email = String(value ?? '').trim().toLowerCase();
@@ -29,6 +38,7 @@ export function loadConfig(env = process.env) {
     throw new Error('ALERT_WEBHOOK_URL must start with http:// or https://');
   }
   return {
+    version: APP_VERSION,
     dataDir,
     mailcomSessionDir: join(dataDir, 'mailcom-session'),
     outlookSessionPath: join(dataDir, 'outlook-session.json'),

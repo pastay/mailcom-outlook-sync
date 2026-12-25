@@ -16,11 +16,13 @@ function makeFakeDeps() {
     markedSpam: [],
     markedNotSpam: [],
     graphCreated: [],
+    graphMoved: [],
     graphReadPatches: [],
     graphAttachments: [],
   };
   const folders = {
     targetId: 'f-mailcom',
+    inboxChildId: 'f-mailcom-inbox',
     spamId: 'f-mailcom-spam',
     archiveChildId: 'f-mailcom-archive',
     deletedId: 'f-deleted',
@@ -75,6 +77,10 @@ function makeFakeDeps() {
       return { id: `out-${payload.mailcomId}` };
     },
     addFileAttachment: async (msgId, att) => { calls.graphAttachments.push([msgId, att]); },
+    moveMessage: async (msgId, destId) => {
+      calls.graphMoved.push([msgId, destId]);
+      return { id: `${msgId}-moved` };
+    },
     setRead: async (msgId, isRead) => { calls.graphReadPatches.push([msgId, isRead]); },
     batchGetMessageStates: async () => graph._states,
   };
@@ -116,13 +122,13 @@ test('syncs new mail.com message to Outlook mailcom folder preserving alias To h
   ];
   await engine.runCycle();
   assert.equal(calls.graphCreated.length, 1);
-  assert.equal(calls.graphCreated[0].folderId, 'f-mailcom');
+  assert.equal(calls.graphCreated[0].folderId, 'f-mailcom-inbox');
   assert.equal(calls.graphCreated[0].to[0], 'myalias@email.com');
   assert.equal(store.get('m1').status, 'active');
   assert.equal(store.get('m1').outlookId, 'out-m1');
 });
 
-test('syncs Outlook delete -> mail.com moveToTrash and Outlook archive -> mail.com Archive', async () => {
+test('syncs Outlook delete -> mail.com moveToTrash and redirects built-in Archive to mailcom/Archive', async () => {
   const { engine, graph, store, calls } = makeFakeDeps();
   await engine.init();
   store.set('m-del', { outlookId: 'o-del', status: 'active', isRead: false, sourceKind: 'inbox' });
@@ -131,15 +137,17 @@ test('syncs Outlook delete -> mail.com moveToTrash and Outlook archive -> mail.c
 
   graph._states.set('o-del', { status: 200, parentFolderId: 'f-deleted', isRead: true });
   graph._states.set('o-arch', { status: 200, parentFolderId: 'f-archive', isRead: true });
-  graph._states.set('o-read', { status: 200, parentFolderId: 'f-mailcom', isRead: true });
+  graph._states.set('o-read', { status: 200, parentFolderId: 'f-mailcom-inbox', isRead: true });
 
   await engine.runCycle();
   assert.deepEqual(calls.trashed, ['m-del']);
   assert.deepEqual(calls.moved, [['m-arch', 'ARCH']]);
+  assert.deepEqual(calls.graphMoved, [['o-arch', 'f-mailcom-archive']]);
   assert.deepEqual(calls.markedRead, ['m-read']);
   assert.equal(store.get('m-del').status, 'deleted');
   assert.equal(store.get('m-arch').status, 'active');
   assert.equal(store.get('m-arch').sourceKind, 'archive');
+  assert.equal(store.get('m-arch').outlookId, 'o-arch-moved');
   assert.equal(store.get('m-read').isRead, true);
 });
 
@@ -159,9 +167,9 @@ test('syncs mail.com Spam and Archive to Outlook subfolders and handles spam mov
   assert.equal(store.get('s1').sourceKind, 'spam');
   assert.equal(store.get('a1').sourceKind, 'archive');
 
-  // Move spam back to INBOX (Mailcom) and inbox mail into Spam
+  // Move spam back to mailcom/Inbox and inbox mail into Spam
   store.set('i1', { outlookId: 'o-i1', status: 'active', isRead: false, sourceKind: 'inbox' });
-  graph._states.set('out-s1', { status: 200, parentFolderId: 'f-mailcom', isRead: false });
+  graph._states.set('out-s1', { status: 200, parentFolderId: 'f-mailcom-inbox', isRead: false });
   graph._states.set('o-i1', { status: 200, parentFolderId: 'f-mailcom-spam', isRead: false });
   await engine.runCycle();
   assert.deepEqual(calls.markedNotSpam, ['s1']);

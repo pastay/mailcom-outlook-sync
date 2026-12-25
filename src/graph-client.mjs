@@ -195,11 +195,20 @@ export class GraphClient {
       this.getWellKnownFolderId('deleteditems'),
       this.getWellKnownFolderId('archive'),
     ]);
-    const [spamId, archiveChildId] = await Promise.all([
+    const [inboxChildId, spamId, archiveChildId] = await Promise.all([
+      this.ensureChildFolder(targetId, 'Inbox'),
       this.ensureChildFolder(targetId, 'Spam'),
       this.ensureChildFolder(targetId, 'Archive'),
     ]);
-    return { targetId, spamId, archiveChildId, deletedId, archiveId };
+    return { targetId, inboxChildId, spamId, archiveChildId, deletedId, archiveId };
+  }
+
+  async moveMessage(messageId, destinationFolderId) {
+    return this.request(`/me/messages/${encodeURIComponent(messageId)}/move`, {
+      method: 'POST',
+      json: { destinationId: destinationFolderId },
+      allow404: true,
+    });
   }
 
   async createReceivedMessage({ folderId, mailcomId, from, to, cc, subject, htmlBody, receivedAtMs, isRead = false }) {

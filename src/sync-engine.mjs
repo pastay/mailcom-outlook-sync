@@ -49,8 +49,9 @@ export class SyncEngine {
     }
     await this.stateStore.save();
     logEvent('info', 'sync-initialized', {
+      version: this.config.version || '0.2.0',
       outlookFolder: this.config.outlookFolderName,
-      outlookSubfolders: ['Spam', 'Archive'],
+      outlookSubfolders: ['Inbox', 'Spam', 'Archive'],
       mailcomArchiveFolder: this.config.mailcomArchiveFolderName,
       monitoredFolders: this.monitoredSources.length,
     });
@@ -75,8 +76,9 @@ export class SyncEngine {
     }
     this.mailcomArchiveFolderId = archive.folderIdentifier;
 
+    const inboxTargetId = this.folders.inboxChildId || this.folders.targetId;
     const sources = [
-      { folderId: this.mailcomInboxFolderId, kind: 'inbox', outlookFolderId: this.folders.targetId },
+      { folderId: this.mailcomInboxFolderId, kind: 'inbox', outlookFolderId: inboxTargetId },
     ];
     if (this.mailcomSpamFolderId && this.folders.spamId) {
       sources.push({ folderId: this.mailcomSpamFolderId, kind: 'spam', outlookFolderId: this.folders.spamId });
@@ -91,7 +93,7 @@ export class SyncEngine {
         if (f.folderIdentifier === this.mailcomArchiveFolderId) continue;
         if (f.folderIdentifier === this.mailcomSpamFolderId) continue;
         if (EXCLUDED_FOLDER_TYPES.has(type)) continue;
-        sources.push({ folderId: f.folderIdentifier, kind: 'inbox', outlookFolderId: this.folders.targetId });
+        sources.push({ folderId: f.folderIdentifier, kind: 'inbox', outlookFolderId: inboxTargetId });
       }
     }
     this.monitoredSources = sources;
@@ -141,15 +143,21 @@ export class SyncEngine {
         continue;
       }
 
-      const movedToArchive = remote.parentFolderId === this.folders.archiveId
-        || (this.folders.archiveChildId && remote.parentFolderId === this.folders.archiveChildId);
-      if (movedToArchive && currentKind !== 'archive') {
+      const movedToBuiltinArchive = remote.parentFolderId === this.folders.archiveId;
+      const movedToMailcomArchive = this.folders.archiveChildId && remote.parentFolderId === this.folders.archiveChildId;
+      if ((movedToBuiltinArchive || movedToMailcomArchive) && currentKind !== 'archive') {
         assertBatchSuccess(
           await this.mailcom.actions.moveToFolder(item.mailcomId, this.mailcomArchiveFolderId),
           item.mailcomId,
         );
+        let nextOutlookId = item.outlookId;
+        if (movedToBuiltinArchive && this.folders.archiveChildId && typeof this.graph.moveMessage === 'function') {
+          const moved = await this.graph.moveMessage(item.outlookId, this.folders.archiveChildId);
+          if (moved?.id) nextOutlookId = moved.id;
+        }
         this.stateStore.set(item.mailcomId, {
           ...item,
+          outlookId: nextOutlookId,
           sourceKind: 'archive',
           sourceFolderId: this.mailcomArchiveFolderId,
           status: 'active',
@@ -157,7 +165,9 @@ export class SyncEngine {
         });
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
-        logEvent('info', 'synced-archive-both', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        logEvent('info', movedToBuiltinArchive ? 'synced-archive-redirected' : 'synced-archive-mailcom', {
+          mailcomIdPrefix: item.mailcomId.slice(0, 8),
+        });
         continue;
       }
 
@@ -176,7 +186,8 @@ export class SyncEngine {
         continue;
       }
 
-      if (remote.parentFolderId === this.folders.targetId && currentKind === 'spam') {
+      const inboxFolderId = this.folders.inboxChildId || this.folders.targetId;
+      if (remote.parentFolderId === inboxFolderId && currentKind === 'spam') {
         assertBatchSuccess(await this.mailcom.actions.markNotSpam(item.mailcomId), item.mailcomId);
         this.stateStore.set(item.mailcomId, {
           ...item,
