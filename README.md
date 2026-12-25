@@ -1,6 +1,6 @@
 # mailcom-outlook-sync (`v0.2.0`)
 
-Lightweight bidirectional sync between **mail.com** (mobile API) and personal **Outlook** (Microsoft Graph API).
+Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver near-real-time **mail.com** email notifications and inbox actions for free accounts.
 
 [English](#english) | [中文说明](#中文说明)
 
@@ -8,14 +8,20 @@ Lightweight bidirectional sync between **mail.com** (mobile API) and personal **
 
 ## English
 
+### Background & Purpose
+
+`mail.com` recently restricted **IMAP, POP3, SMTP, and automatic forwarding** to paid Premium accounts only (see the community discussion on [Reddit — r/degoogle](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)).
+
+This project is **not** intended to be a full general-purpose bidirectional mail sync client. Its goal is much simpler: **use a free personal Outlook mailbox as a push relay for `mail.com`**, so incoming mail (including aliases) arrives promptly in Outlook while everyday actions (delete, archive, spam/not-spam, read state) are cleanly reflected back to `mail.com`.
+
 ### Features
 
 - **Parallel folder layout under Outlook `mailcom/`**:
-  - `mailcom/Inbox` ↔ `mail.com` `INBOX` (preserves original sender, alias recipients, HTML body, and attachments up to 3 MB)
+  - `mailcom/Inbox` ← `mail.com` `INBOX` (preserves original sender, alias recipients, HTML body, and attachments up to 3 MB)
   - `mailcom/Spam` ↔ `mail.com` `SPAM` (moving between `mailcom/Inbox` and `mailcom/Spam` triggers `markSpam` / `markNotSpam`)
-  - `mailcom/Archive` ↔ `mail.com` `Archive` (**archived mail never stays in Outlook's built-in `Archive`**; if you click Outlook's Archive button, it is automatically moved into `mailcom/Archive` and archived on `mail.com`)
-- **Delete sync**: Deleting a message in Outlook (`Deleted Items` or hard delete) moves it to `Trash` on `mail.com` (reversible).
-- **Read state**: Bidirectional read/unread synchronization across `Inbox`, `Spam`, and `Archive`.
+  - `mailcom/Archive` ↔ `mail.com` `Archive` (**archived mail never stays in Outlook's built-in `Archive`**; clicking Outlook's Archive button automatically moves the message into `mailcom/Archive` and archives it on `mail.com`)
+- **Delete action**: Deleting a message in Outlook (`Deleted Items` or hard delete) moves it to `Trash` on `mail.com` (reversible).
+- **Read state**: Reflects read/unread changes between Outlook and `mail.com` across `Inbox`, `Spam`, and `Archive`.
 - **Network & security hardening**: Zero inbound ports, IPv4-only DNS (`AF_INET`, zero `AAAA` queries) with 5-minute in-memory cache, `read_only: true`, `cap_drop: ALL`, `no-new-privileges: true`, non-root `USER node` (`1000:1000`), and multi-stage Alpine runtime image without `npm`/`yarn`/`corepack`.
 
 ### 1. Create a Microsoft Entra ID Public Client App
@@ -36,7 +42,8 @@ cp .env.example .env && chmod 600 .env
 # Edit .env and set MAILCOM_EMAIL and OUTLOOK_CLIENT_ID
 ```
 
-> The container runs as UID/GID `1000:1000`. If your host directory uses a different owner, `chown` `./data` or override `user:` in `compose.yaml`.
+> The container runs as UID/GID `1000:1000`. If your host directory uses a different owner, `chown` `./data` or override `user:` in `compose.yaml`.  
+> In addition to `env_file: .env`, the app also auto-loads `/data/.env` on startup if mounted (via Node.js 22 native `process.loadEnvFile`, without overriding explicit environment variables).
 
 ### 3. One-Time OAuth Authorization
 
@@ -71,20 +78,29 @@ Logs emit structured JSON events only (including `version`) and never print mess
 - Mobile Outlook apps may require enabling notifications for custom subfolders (`mailcom/Inbox`).
 - Unofficial project: `mail.com` mobile API and login pages can change over time; if re-authentication is needed, re-run step 3 and restart the container.
 
+### Acknowledgements
+
+- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge) — reference for the `mail.com` Android OAuth login flow, strict `*.mail.com` HTTPS validation, and the `HEAD UserData` compatibility workaround.
+- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk) — the underlying `mail.com` mobile API SDK used by this project.
+
 ---
 
 ## 中文说明
 
-轻量级 **`mail.com`（移动端 API）↔ 个人 Outlook（Microsoft Graph API）** 双向同步服务。
+### 项目背景与定位
+
+`mail.com` 已收回免费用户的 **IMAP / POP3 / SMTP** 使用权限，且不开放自动转发（相关社区讨论见 [Reddit — r/degoogle](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)）。
+
+本项目**并非**通用的“双向邮件同步”客户端，核心目的是：**借助个人 Outlook 邮箱（Microsoft Graph API）作为中继，为免费 `mail.com` 账号实现准实时邮件推送与集中收阅**，并顺带将日常操作（删除、归档、垃圾邮件标记、已读状态）回写到 `mail.com`。
 
 ### 功能特性
 
 - **Outlook `mailcom/` 下并列子文件夹结构**：
-  - `mailcom/Inbox` ↔ `mail.com` `INBOX`（保留原始发件人、Alias 收件人、HTML 正文与 ≤3 MB 附件）
-  - `mailcom/Spam` ↔ `mail.com` `SPAM`（在 `Inbox` 与 `Spam` 间拖动自动同步 `markSpam` / `markNotSpam`）
+  - `mailcom/Inbox` ← `mail.com` `INBOX`（保留原始发件人、Alias 收件人、HTML 正文与 ≤3 MB 附件）
+  - `mailcom/Spam` ↔ `mail.com` `SPAM`（在 `Inbox` 与 `Spam` 间拖动自动回写 `markSpam` / `markNotSpam`）
   - `mailcom/Archive` ↔ `mail.com` `Archive`（**归档邮件不会留在 Outlook 内置 `Archive`**；即使点击 Outlook 归档按钮，也会自动迁入 `mailcom/Archive` 并同步归档到 `mail.com`）
-- **删除同步**：在 Outlook 中删除邮件（移入「已删除邮件」或彻底删除）后，`mail.com` 侧同步移入回收站（可逆）。
-- **双向已读**：`Inbox`、`Spam`、`Archive` 均支持已读/未读状态双向同步。
+- **删除回写**：在 Outlook 中删除邮件（移入「已删除邮件」或彻底删除）后，`mail.com` 侧同步移入回收站（可逆）。
+- **已读回写**：`Inbox`、`Spam`、`Archive` 均支持已读/未读状态同步。
 - **网络与安全加固**：零入站端口、纯 IPv4 DNS（`AF_INET`，零 `AAAA` 查询）+ 5 分钟内存缓存、`read_only: true`、`cap_drop: ALL`、`no-new-privileges: true`、非 root `USER node`（`1000:1000`），多阶段 Alpine 运行镜像剔除了 `npm`/`yarn`/`corepack`。
 
 ### 快速部署
@@ -96,6 +112,7 @@ Logs emit structured JSON events only (including `version`) and never print mess
    cp .env.example .env && chmod 600 .env
    # 编辑 .env 填入 MAILCOM_EMAIL 与 OUTLOOK_CLIENT_ID
    ```
+   > 除 `env_file: .env` 外，程序启动时也会自动检测并读取 `/data/.env`（基于 Node.js 22 原生 `process.loadEnvFile`，不覆盖已显式设置的环境变量）。
 3. **一次性双端 OAuth 授权**（主密码不落盘，仅保存可刷新的 OAuth 会话至 `./data`）：
    ```bash
    # mail.com（推荐浏览器 PKCE 方式，可用密码管理器并兼容 2FA/风控页）
@@ -117,4 +134,12 @@ Logs emit structured JSON events only (including `version`) and never print mess
 - 若需本地构建镜像而非拉取 GHCR，将 `compose.yaml` 中的 `image:` 替换为 `build: .` 后执行 `docker compose up -d --build`。
 - 手机端 Outlook App 如需新邮件通知，请在 App 设置中单独开启自定义子文件夹（`mailcom/Inbox`）提醒。
 - 本项目为非官方实现；若 `mail.com` 登录页或接口变动导致会话失效，重跑第 3 步并重启容器即可。
-- 许可证：MIT
+
+### 鸣谢与参考项目
+
+- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge) — 借鉴其 `mail.com` Android OAuth 登录流程、严格的 `*.mail.com` HTTPS 域名白名单及 `HEAD UserData` 兼容层思路。
+- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk) — 本项目直接依赖的 `mail.com` 移动端 API SDK。
+
+### 许可证
+
+MIT — 详见 [LICENSE](LICENSE)。
