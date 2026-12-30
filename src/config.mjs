@@ -13,9 +13,9 @@ export function loadOptionalEnvFile(dataDir = process.env.DATA_DIR || '/data') {
 
 export const APP_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.4.0';
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.5.0';
   } catch {
-    return '0.4.0';
+    return '0.5.0';
   }
 })();
 
@@ -41,6 +41,11 @@ export function loadConfig(env = process.env) {
   const syncIntervalSec = Math.max(10, Number(env.SYNC_INTERVAL_SEC) || 15);
   const lookbackSec = Math.max(30, Number(env.LOOKBACK_SEC) || 120);
   const initialLookbackHours = Math.max(0, Number(env.INITIAL_LOOKBACK_HOURS ?? 24));
+  const parseOptionalDaysMs = (raw) => {
+    if (raw === undefined || String(raw).trim() === '') return null;
+    const days = Number(raw);
+    return Number.isFinite(days) && days >= 0 ? days * 86400 * 1000 : null;
+  };
   const alertWebhookUrl = String(env.ALERT_WEBHOOK_URL ?? '').trim();
   if (alertWebhookUrl && !alertWebhookUrl.startsWith('https://') && !alertWebhookUrl.startsWith('http://')) {
     throw new Error('ALERT_WEBHOOK_URL must start with http:// or https://');
@@ -58,6 +63,12 @@ export function loadConfig(env = process.env) {
     syncIntervalMs: syncIntervalSec * 1000,
     lookbackMs: lookbackSec * 1000,
     initialLookbackMs: initialLookbackHours * 3600 * 1000,
+    folderLookbackMs: {
+      sent: parseOptionalDaysMs(env.SENT_LOOKBACK_DAYS),
+      archive: parseOptionalDaysMs(env.ARCHIVE_LOOKBACK_DAYS),
+      spam: parseOptionalDaysMs(env.SPAM_LOOKBACK_DAYS),
+      trash: parseOptionalDaysMs(env.TRASH_LOOKBACK_DAYS),
+    },
     includeCustomFolders: env.INCLUDE_CUSTOM_FOLDERS === '1',
     trashOnOutlookHardDelete: env.TRASH_ON_OUTLOOK_HARD_DELETE !== '0',
     alertWebhookUrl,

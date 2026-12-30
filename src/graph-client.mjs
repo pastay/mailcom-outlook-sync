@@ -282,6 +282,36 @@ export class GraphClient {
     });
   }
 
+  async scanTaggedMessagesByFolders(folderIds, top = 100) {
+    const validIds = [...new Set((folderIds || []).filter(Boolean))];
+    const byMailcomId = new Map();
+    const filterExpr = `id eq '${PROP_MAILCOM_ID}'`;
+    const chunkSize = 20;
+    for (let i = 0; i < validIds.length; i += chunkSize) {
+      const chunk = validIds.slice(i, i + chunkSize);
+      const requests = chunk.map((folderId, idx) => ({
+        id: String(idx),
+        method: 'GET',
+        url: `/me/mailFolders/${encodeURIComponent(folderId)}/messages?$top=${top}&$select=id,parentFolderId,isRead&$expand=singleValueExtendedProperties($filter=${encodeURIComponent(filterExpr)})`,
+      }));
+      const res = await this.request('/$batch', { method: 'POST', json: { requests } });
+      for (const item of res?.responses || []) {
+        if (!item || item.status < 200 || item.status >= 300) continue;
+        for (const msg of item.body?.value || []) {
+          const mailcomId = msg?.singleValueExtendedProperties?.[0]?.value;
+          if (!mailcomId || !msg?.id) continue;
+          byMailcomId.set(String(mailcomId), {
+            status: 200,
+            outlookId: msg.id,
+            parentFolderId: msg.parentFolderId,
+            isRead: Boolean(msg.isRead),
+          });
+        }
+      }
+    }
+    return byMailcomId;
+  }
+
   async batchGetMessageStates(outlookIds) {
     const results = new Map();
     const chunkSize = 20;

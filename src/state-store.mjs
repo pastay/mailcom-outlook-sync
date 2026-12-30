@@ -9,6 +9,7 @@ export class StateStore {
     this.state = {
       version: STATE_VERSION,
       lastPollAt: 0,
+      lastPollByKind: {},
       folders: {},
       items: {},
     };
@@ -20,11 +21,25 @@ export class StateStore {
       this.state = {
         version: STATE_VERSION,
         lastPollAt: Number(saved.lastPollAt) || 0,
+        lastPollByKind: saved.lastPollByKind && typeof saved.lastPollByKind === 'object' ? saved.lastPollByKind : {},
         folders: saved.folders && typeof saved.folders === 'object' ? saved.folders : {},
         items: saved.items,
       };
     }
     return this.state;
+  }
+
+  getLastPollAtForKind(kind) {
+    if (kind && Object.hasOwn(this.state.lastPollByKind, kind)) {
+      return Number(this.state.lastPollByKind[kind]) || 0;
+    }
+    return this.state.lastPollAt;
+  }
+
+  setLastPollAtForKind(kind, timestamp) {
+    if (!kind) return;
+    const prev = this.getLastPollAtForKind(kind);
+    this.state.lastPollByKind[kind] = Math.max(prev, Number(timestamp) || 0);
   }
 
   get(mailcomId) {

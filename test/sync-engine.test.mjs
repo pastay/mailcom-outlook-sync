@@ -341,3 +341,27 @@ test('safeTrashOnMailcom tolerates remote 404 without throwing', async () => {
   mailcom.actions.moveToTrash = async (id) => ({ [id]: { status: 404 } });
   await assert.doesNotReject(() => engine.safeTrashOnMailcom('gone-1'));
 });
+
+test('folder scan by mailcom_id handles rotated outlookId and heals mis-marked deleted items', async () => {
+  const { engine, graph, store, calls } = makeFakeDeps();
+  await engine.init();
+  // Simulate previously mis-marked deleted item whose Outlook ID rotated when user clicked Archive
+  store.set('m-rot-arch', { outlookId: 'old-stale-id-1', status: 'deleted', sourceKind: 'inbox', isRead: false });
+  store.set('m-rot-del', { outlookId: 'old-stale-id-2', status: 'deleted', sourceKind: 'inbox', isRead: false });
+  graph.scanTaggedMessagesByFolders = async () => new Map([
+    ['m-rot-arch', { status: 200, outlookId: 'new-arch-id', parentFolderId: 'f-archive', isRead: true }],
+    ['m-rot-del', { status: 200, outlookId: 'new-del-id', parentFolderId: 'f-deleted', isRead: true }],
+  ]);
+
+  await engine.runCycle();
+  assert.deepEqual(calls.moved, [['m-rot-arch', 'ARCH']]);
+  assert.deepEqual(calls.trashed, ['m-rot-del']);
+  assert.deepEqual(calls.graphMoved, [
+    ['new-arch-id', 'f-mailcom-archive'],
+    ['new-del-id', 'f-mailcom-trash'],
+  ]);
+  assert.equal(store.get('m-rot-arch').status, 'active');
+  assert.equal(store.get('m-rot-arch').sourceKind, 'archive');
+  assert.equal(store.get('m-rot-del').status, 'active');
+  assert.equal(store.get('m-rot-del').sourceKind, 'trash');
+});

@@ -1,4 +1,4 @@
-# mailcom-outlook-sync (`v0.4.0`)
+# mailcom-outlook-sync (`v0.5.0`)
 
 Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver near-real-time **mail.com** email notifications and inbox actions for free accounts.
 

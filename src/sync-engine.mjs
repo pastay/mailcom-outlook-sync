@@ -50,9 +50,17 @@ export class SyncEngine {
         : 0;
       this.stateStore.setLastPollAt(startFrom);
     }
+    if (this.config.folderLookbackMs && typeof this.stateStore.setLastPollAtForKind === 'function') {
+      for (const [kind, ms] of Object.entries(this.config.folderLookbackMs)) {
+        if (ms !== null && ms !== undefined) {
+          const overrideCutoff = ms === 0 ? 0 : Math.max(0, Date.now() - ms);
+          this.stateStore.state.lastPollByKind[kind] = overrideCutoff;
+        }
+      }
+    }
     await this.stateStore.save();
     logEvent('info', 'sync-initialized', {
-      version: this.config.version || '0.4.0',
+      version: this.config.version || '0.5.0',
       outlookFolder: this.config.outlookFolderName,
       outlookSubfolders: ['Inbox', 'Sent', 'Drafts', 'Outbox', 'Spam', 'Archive', 'Trash'],
       mailcomArchiveFolder: this.config.mailcomArchiveFolderName,
@@ -213,13 +221,54 @@ export class SyncEngine {
 
   async syncFromOutlook(outlookChangedIds) {
     const active = this.stateStore.activeItems();
-    if (!active.length) return false;
-    const states = await this.graph.batchGetMessageStates(active.map((item) => item.outlookId));
+    const useFolderScan = typeof this.graph.scanTaggedMessagesByFolders === 'function';
+    let byMailcomId = null;
+    let statesByOutlookId = null;
+
+    if (useFolderScan) {
+      byMailcomId = await this.graph.scanTaggedMessagesByFolders([
+        this.folders.targetId,
+        this.folders.inboxChildId,
+        this.folders.sentChildId,
+        this.folders.spamId,
+        this.folders.archiveChildId,
+        this.folders.trashChildId,
+        this.folders.archiveId,
+        this.folders.deletedId,
+      ]);
+    } else if (active.length) {
+      statesByOutlookId = await this.graph.batchGetMessageStates(active.map((item) => item.outlookId));
+    }
+
+    // Build candidate list: all active items PLUS any previously mis-marked 'deleted' items
+    // still physically present in Outlook Archive / Deleted Items / Mailcom folders.
+    const candidates = new Map(active.map((item) => [item.mailcomId, item]));
+    if (byMailcomId) {
+      for (const [mailcomId, remote] of byMailcomId.entries()) {
+        if (candidates.has(mailcomId)) continue;
+        const existing = this.stateStore.get(mailcomId);
+        if (!existing || existing.status === 'deleted') {
+          candidates.set(mailcomId, {
+            mailcomId,
+            outlookId: remote.outlookId,
+            status: 'active',
+            sourceKind: existing?.sourceKind || 'inbox',
+            sourceFolderId: existing?.sourceFolderId || this.mailcomInboxFolderId,
+            isRead: remote.isRead,
+          });
+        }
+      }
+    }
+    if (!candidates.size) return false;
+
     let dirty = false;
 
-    for (const item of active) {
-      const remote = states.get(item.outlookId);
+    for (const item of candidates.values()) {
+      const remote = byMailcomId
+        ? (byMailcomId.get(item.mailcomId) || { status: 404 })
+        : statesByOutlookId?.get(item.outlookId);
       if (!remote) continue;
+      const currentOutlookId = remote.outlookId || item.outlookId;
       const currentKind = item.sourceKind || 'inbox';
 
       if (remote.status === 404) {
@@ -243,15 +292,15 @@ export class SyncEngine {
         if (currentKind === 'trash') {
           await this.safePermanentDeleteOnMailcom(item.mailcomId);
           if (typeof this.graph.deleteMessage === 'function') {
-            await this.graph.deleteMessage(item.outlookId);
+            await this.graph.deleteMessage(currentOutlookId);
           }
-          this.stateStore.set(item.mailcomId, { ...item, status: 'purged', isRead: remote.isRead });
+          this.stateStore.set(item.mailcomId, { ...item, outlookId: currentOutlookId, status: 'purged', isRead: remote.isRead });
           logEvent('info', 'synced-permanent-delete', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
         } else {
           await this.safeTrashOnMailcom(item.mailcomId);
-          let nextOutlookId = item.outlookId;
+          let nextOutlookId = currentOutlookId;
           if (this.folders.trashChildId && typeof this.graph.moveMessage === 'function') {
-            const moved = await this.graph.moveMessage(item.outlookId, this.folders.trashChildId);
+            const moved = await this.graph.moveMessage(currentOutlookId, this.folders.trashChildId);
             if (moved?.id) nextOutlookId = moved.id;
           }
           this.stateStore.set(item.mailcomId, {
@@ -275,6 +324,7 @@ export class SyncEngine {
         await this.safeTrashOnMailcom(item.mailcomId);
         this.stateStore.set(item.mailcomId, {
           ...item,
+          outlookId: currentOutlookId,
           sourceKind: 'trash',
           sourceFolderId: this.mailcomTrashFolderId,
           status: 'active',
@@ -293,9 +343,9 @@ export class SyncEngine {
           await this.mailcom.actions.moveToFolder(item.mailcomId, this.mailcomArchiveFolderId),
           item.mailcomId,
         );
-        let nextOutlookId = item.outlookId;
+        let nextOutlookId = currentOutlookId;
         if (movedToBuiltinArchive && this.folders.archiveChildId && typeof this.graph.moveMessage === 'function') {
-          const moved = await this.graph.moveMessage(item.outlookId, this.folders.archiveChildId);
+          const moved = await this.graph.moveMessage(currentOutlookId, this.folders.archiveChildId);
           if (moved?.id) nextOutlookId = moved.id;
         }
         this.stateStore.set(item.mailcomId, {
@@ -318,6 +368,7 @@ export class SyncEngine {
         assertBatchSuccess(await this.mailcom.actions.markSpam(item.mailcomId), item.mailcomId);
         this.stateStore.set(item.mailcomId, {
           ...item,
+          outlookId: currentOutlookId,
           sourceKind: 'spam',
           sourceFolderId: this.mailcomSpamFolderId,
           status: 'active',
@@ -338,6 +389,7 @@ export class SyncEngine {
         }
         this.stateStore.set(item.mailcomId, {
           ...item,
+          outlookId: currentOutlookId,
           sourceKind: 'inbox',
           sourceFolderId: this.mailcomInboxFolderId,
           status: 'active',
@@ -351,13 +403,15 @@ export class SyncEngine {
         continue;
       }
 
-      if (remote.isRead !== Boolean(item.isRead)) {
-        if (remote.isRead) assertBatchSuccess(await this.mailcom.actions.markRead(item.mailcomId), item.mailcomId);
-        else assertBatchSuccess(await this.mailcom.actions.markUnread(item.mailcomId), item.mailcomId);
-        this.stateStore.set(item.mailcomId, { ...item, isRead: remote.isRead });
+      if (remote.isRead !== Boolean(item.isRead) || currentOutlookId !== item.outlookId) {
+        if (remote.isRead !== Boolean(item.isRead)) {
+          if (remote.isRead) assertBatchSuccess(await this.mailcom.actions.markRead(item.mailcomId), item.mailcomId);
+          else assertBatchSuccess(await this.mailcom.actions.markUnread(item.mailcomId), item.mailcomId);
+          logEvent('info', 'synced-read-to-mailcom', { mailcomIdPrefix: item.mailcomId.slice(0, 8), isRead: remote.isRead });
+        }
+        this.stateStore.set(item.mailcomId, { ...item, outlookId: currentOutlookId, isRead: remote.isRead });
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
-        logEvent('info', 'synced-read-to-mailcom', { mailcomIdPrefix: item.mailcomId.slice(0, 8), isRead: remote.isRead });
       }
     }
     return dirty;
@@ -406,11 +460,15 @@ export class SyncEngine {
   }
 
   async syncFromMailcom(outlookChangedIds) {
-    const cutoff = Math.max(0, this.stateStore.getLastPollAt() - this.config.lookbackMs);
-    let maxSeen = this.stateStore.getLastPollAt();
+    let globalMaxSeen = this.stateStore.getLastPollAt();
     let dirty = false;
 
     for (const source of this.monitoredSources) {
+      const kindPollAt = typeof this.stateStore.getLastPollAtForKind === 'function'
+        ? this.stateStore.getLastPollAtForKind(source.kind)
+        : this.stateStore.getLastPollAt();
+      const cutoff = kindPollAt > 0 ? Math.max(0, kindPollAt - this.config.lookbackMs) : 0;
+      let kindMaxSeen = kindPollAt;
       const response = await this.mailcom.mail.listByFolder(source.folderId, {
         amount: 50,
         orderBy: 'INTERNALDATE desc',
@@ -479,7 +537,8 @@ export class SyncEngine {
           sourceKind: source.kind,
           sourceFolderId: source.folderId,
         });
-        if (msgTime > maxSeen) maxSeen = msgTime;
+        if (msgTime > kindMaxSeen) kindMaxSeen = msgTime;
+        if (msgTime > globalMaxSeen) globalMaxSeen = msgTime;
         dirty = true;
         logEvent('info', 'synced-new-mail', {
           mailcomIdPrefix: mailcomId.slice(0, 8),
@@ -487,10 +546,15 @@ export class SyncEngine {
           attachments: attachments.length,
         });
       }
+
+      if (kindMaxSeen > kindPollAt && typeof this.stateStore.setLastPollAtForKind === 'function') {
+        this.stateStore.setLastPollAtForKind(source.kind, kindMaxSeen);
+        dirty = true;
+      }
     }
 
-    if (maxSeen > this.stateStore.getLastPollAt()) {
-      this.stateStore.setLastPollAt(maxSeen);
+    if (globalMaxSeen > this.stateStore.getLastPollAt()) {
+      this.stateStore.setLastPollAt(globalMaxSeen);
       dirty = true;
     }
     return dirty;
