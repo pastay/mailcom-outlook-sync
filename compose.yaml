@@ -1,17 +1,25 @@
 services:
   mailcom-outlook-sync:
-    image: ghcr.io/pastay/mailcom-outlook-sync:latest
+    # 灰度验证 Go 重构分支时，可先改为对应分支标签（如 :go-refactor）
+    image: ghcr.io/pastay/mailcom-outlook-sync:go-refactor
     container_name: mailcom-outlook-sync
     restart: unless-stopped
     read_only: true
-    tmpfs:
-      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 192m
+    # 常驻轮询内存通常约 10-15 MB；保留 128m 硬上限是为 Outbox 代发较大附件（API 上限 25 MB）预留 base64/JSON 编解码峰值
+    mem_limit: 128m
+    stop_grace_period: 15s
+    environment:
+      - GOMEMLIMIT=96MiB
     env_file:
       - .env
     volumes:
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,1002 @@
+package syncer
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"mailcom-outlook-sync/internal/config"
+	"mailcom-outlook-sync/internal/graph"
+	"mailcom-outlook-sync/internal/mailcom"
+	"mailcom-outlook-sync/internal/state"
+)
+
+const (
+	MaxSimpleAttachmentBytes int64 = 3 * 1024 * 1024
+	defaultFolderScanTop           = 100
+	defaultMailcomListAmount       = 50
+	fileAttachmentODataType        = "#microsoft.graph.fileAttachment"
+)
+
+var (
+	excludedFolderTypes = map[string]struct{}{
+		"TRASH":  {},
+		"DRAFTS": {},
+		"OUTBOX": {},
+		"SENT":   {},
+		"SPAM":   {},
+	}
+	htmlEscaper = strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+	)
+	standardSubfolders = []string{"Inbox", "Sent", "Drafts", "Outbox", "Spam", "Archive", "Trash"}
+)
+
+type MailcomAPI interface {
+	Login(ctx context.Context) (*mailcom.TokenSession, error)
+	ListFolders(ctx context.Context) ([]mailcom.Folder, error)
+	CreateFolder(ctx context.Context, name, folderType string) (*mailcom.Folder, error)
+	ListByFolder(ctx context.Context, folderID string, opts mailcom.ListMailOptions) (*mailcom.MessagesResponse, error)
+	GetBody(ctx context.Context, mailID string) (string, error)
+	DownloadAttachment(ctx context.Context, mailID, attachmentID string) (*mailcom.DownloadedAttachment, error)
+	Send(ctx context.Context, input mailcom.SendMailInput) (*mailcom.SubmissionResult, error)
+	MarkRead(ctx context.Context, mailID string) (mailcom.BatchUpdateResult, error)
+	MarkUnread(ctx context.Context, mailID string) (mailcom.BatchUpdateResult, error)
+	MarkSpam(ctx context.Context, mailID string) (mailcom.BatchUpdateResult, error)
+	MarkNotSpam(ctx context.Context, mailID string) (mailcom.BatchUpdateResult, error)
+	MoveToTrash(ctx context.Context, mailID string) (mailcom.BatchUpdateResult, error)
+	MoveToFolder(ctx context.Context, mailID, folderID string) (mailcom.BatchUpdateResult, error)
+	DeletePermanent(ctx context.Context, mailID string) error
+}
+
+type GraphAPI interface {
+	EnsureStandardFolders(ctx context.Context, targetFolderName string) (graph.StandardFolders, error)
+	ListOutboxMessages(ctx context.Context, folderID string) ([]graph.OutboxMessage, error)
+	ListMessageAttachments(ctx context.Context, messageID string) ([]graph.MessageAttachment, error)
+	MoveMessage(ctx context.Context, messageID, destinationFolderID string) (*graph.MessageRef, error)
+	DeleteMessage(ctx context.Context, messageID string) error
+	CreateReceivedMessage(ctx context.Context, input graph.CreateReceivedMessageInput) (*graph.MessageRef, error)
+	AddFileAttachment(ctx context.Context, messageID string, att graph.FileAttachmentInput) error
+	SetRead(ctx context.Context, messageID string, isRead bool) error
+	ScanTaggedMessagesByFolders(ctx context.Context, folderIDs []string, top int) (map[string]graph.MessageState, error)
+}
+
+type StateStore interface {
+	Load() (state.Data, error)
+	Save() error
+	Get(mailcomID string) (state.Item, bool)
+	Has(mailcomID string) bool
+	Set(mailcomID string, record state.Item)
+	ActiveItems() []state.ActiveItem
+	GetLastPollAt() int64
+	SetLastPollAt(timestamp int64)
+	GetLastPollAtForKind(kind string) int64
+	SetLastPollAtForKind(kind string, timestamp int64)
+	OverrideLastPollAtForKind(kind string, timestamp int64)
+	SetFolderIDs(folders map[string]string)
+}
+
+type monitoredSource struct {
+	folderID        string
+	kind            string
+	outlookFolderID string
+}
+
+type Engine struct {
+	cfg     *config.Config
+	mailcom MailcomAPI
+	graph   GraphAPI
+	store   StateStore
+	logger  *slog.Logger
+	now     func() time.Time
+
+	folders                graph.StandardFolders
+	mailcomInboxFolderID   string
+	mailcomSentFolderID    string
+	mailcomSpamFolderID    string
+	mailcomTrashFolderID   string
+	mailcomArchiveFolderID string
+	monitoredSources       []monitoredSource
+	failedOutboxIDs        map[string]struct{}
+}
+
+func NewEngine(cfg *config.Config, mc MailcomAPI, gc GraphAPI, store StateStore, logger *slog.Logger) *Engine {
+	if logger == nil {
+		logger = config.NewJSONLogger(cfg.Version)
+	}
+	return &Engine{
+		cfg:             cfg,
+		mailcom:         mc,
+		graph:           gc,
+		store:           store,
+		logger:          logger,
+		now:             time.Now,
+		failedOutboxIDs: make(map[string]struct{}),
+	}
+}
+
+func (e *Engine) Init(ctx context.Context) error {
+	if _, err := e.store.Load(); err != nil {
+		return err
+	}
+	if _, err := e.mailcom.Login(ctx); err != nil {
+		return err
+	}
+	folders, err := e.graph.EnsureStandardFolders(ctx, e.cfg.OutlookFolderName)
+	if err != nil {
+		return err
+	}
+	e.folders = folders
+	e.store.SetFolderIDs(folders.ToMap())
+
+	if err := e.RefreshMailcomFolders(ctx); err != nil {
+		return err
+	}
+
+	if e.store.GetLastPollAt() == 0 {
+		var startFrom int64
+		if e.cfg.InitialLookback > 0 {
+			startFrom = clampNonNegative(e.now().UnixMilli() - e.cfg.InitialLookback.Milliseconds())
+		}
+		e.store.SetLastPollAt(startFrom)
+	}
+	for kind, lookback := range e.cfg.FolderLookback {
+		var overrideCutoff int64
+		if lookback > 0 {
+			overrideCutoff = clampNonNegative(e.now().UnixMilli() - lookback.Milliseconds())
+		}
+		e.store.OverrideLastPollAtForKind(kind, overrideCutoff)
+	}
+
+	if err := e.store.Save(); err != nil {
+		return err
+	}
+
+	e.logger.Info("sync-initialized",
+		"outlookFolder", e.cfg.OutlookFolderName,
+		"outlookSubfolders", standardSubfolders,
+		"mailcomArchiveFolder", e.cfg.MailcomArchiveFolderName,
+		"monitoredFolders", len(e.monitoredSources),
+	)
+	return nil
+}
+
+func (e *Engine) RefreshMailcomFolders(ctx context.Context) error {
+	listed, err := e.mailcom.ListFolders(ctx)
+	if err != nil {
+		return err
+	}
+	rawFolders := make([]mailcom.Folder, 0)
+	for _, f := range mailcom.FlattenFolders(listed) {
+		if f.FolderIdentifier != "" {
+			rawFolders = append(rawFolders, f)
+		}
+	}
+
+	var inboxID, sentID, spamID, trashID, archiveID string
+	wantArchive := strings.ToLower(strings.TrimSpace(e.cfg.MailcomArchiveFolderName))
+
+	for _, f := range rawFolders {
+		fType := strings.ToUpper(strings.TrimSpace(f.Attribute.FolderType))
+		switch fType {
+		case "INBOX":
+			if inboxID == "" {
+				inboxID = f.FolderIdentifier
+			}
+		case "SENT":
+			if sentID == "" {
+				sentID = f.FolderIdentifier
+			}
+		case "SPAM":
+			if spamID == "" {
+				spamID = f.FolderIdentifier
+			}
+		case "TRASH":
+			if trashID == "" {
+				trashID = f.FolderIdentifier
+			}
+		}
+
+		name := strings.TrimSpace(f.Attribute.FolderName)
+		if name == "" {
+			name = strings.TrimSpace(f.Attribute.FolderFullname)
+		}
+		if archiveID == "" && strings.ToLower(name) == wantArchive {
+			archiveID = f.FolderIdentifier
+		}
+	}
+
+	if inboxID == "" {
+		return errors.New("mail.com INBOX folder not found")
+	}
+	if archiveID == "" {
+		created, err := e.mailcom.CreateFolder(ctx, e.cfg.MailcomArchiveFolderName, "USER_DEFINED")
+		if err != nil {
+			return err
+		}
+		archiveID = created.FolderIdentifier
+		e.logger.Info("mailcom-archive-created", "name", e.cfg.MailcomArchiveFolderName)
+	}
+
+	e.mailcomInboxFolderID = inboxID
+	e.mailcomSentFolderID = sentID
+	e.mailcomSpamFolderID = spamID
+	e.mailcomTrashFolderID = trashID
+	e.mailcomArchiveFolderID = archiveID
+
+	inboxTargetID := e.folders.InboxChildID
+	if inboxTargetID == "" {
+		inboxTargetID = e.folders.TargetID
+	}
+
+	sources := []monitoredSource{
+		{folderID: inboxID, kind: "inbox", outlookFolderID: inboxTargetID},
+	}
+	if sentID != "" && e.folders.SentChildID != "" {
+		sources = append(sources, monitoredSource{folderID: sentID, kind: "sent", outlookFolderID: e.folders.SentChildID})
+	}
+	if spamID != "" && e.folders.SpamID != "" {
+		sources = append(sources, monitoredSource{folderID: spamID, kind: "spam", outlookFolderID: e.folders.SpamID})
+	}
+	if archiveID != "" && e.folders.ArchiveChildID != "" {
+		sources = append(sources, monitoredSource{folderID: archiveID, kind: "archive", outlookFolderID: e.folders.ArchiveChildID})
+	}
+	if trashID != "" && e.folders.TrashChildID != "" {
+		sources = append(sources, monitoredSource{folderID: trashID, kind: "trash", outlookFolderID: e.folders.TrashChildID})
+	}
+
+	if e.cfg.IncludeCustomFolders {
+		for _, f := range rawFolders {
+			id := f.FolderIdentifier
+			if id == inboxID || id == sentID || id == archiveID || id == spamID || id == trashID {
+				continue
+			}
+			fType := strings.ToUpper(strings.TrimSpace(f.Attribute.FolderType))
+			if _, excluded := excludedFolderTypes[fType]; excluded {
+				continue
+			}
+			sources = append(sources, monitoredSource{folderID: id, kind: "inbox", outlookFolderID: inboxTargetID})
+		}
+	}
+
+	e.monitoredSources = sources
+	return nil
+}
+
+func (e *Engine) SaveState() error {
+	return e.store.Save()
+}
+
+// RunCycle 单轮同步顺序：Outbox 代发 -> Outlook 回写 mail.com -> mail.com 拉取至 Outlook。
+func (e *Engine) RunCycle(ctx context.Context) error {
+	// 0. 显式 Outbox 代发队列（由用户从 mailcom/Drafts 移入 mailcom/Outbox 触发）
+	if err := e.processOutbox(ctx); err != nil {
+		return err
+	}
+
+	dirty := false
+	outlookChangedIDs := make(map[string]struct{})
+
+	// 1. Outlook -> mail.com（删除重定向/彻底删除、归档、Spam、恢复、已读、ID 轮换自愈）
+	outlookDirty, err := e.syncFromOutlook(ctx, outlookChangedIDs)
+	dirty = dirty || outlookDirty
+	if err != nil {
+		if dirty {
+			_ = e.store.Save()
+		}
+		return err
+	}
+
+	// 2. mail.com -> Outlook（新邮件及附件 + 反向已读状态）
+	mailcomDirty, err := e.syncFromMailcom(ctx, outlookChangedIDs)
+	dirty = dirty || mailcomDirty
+	if err != nil {
+		if dirty {
+			_ = e.store.Save()
+		}
+		return err
+	}
+
+	if dirty {
+		return e.store.Save()
+	}
+	return nil
+}
+
+func (e *Engine) processOutbox(ctx context.Context) error {
+	if e.folders.OutboxChildID == "" {
+		return nil
+	}
+	messages, err := e.graph.ListOutboxMessages(ctx, e.folders.OutboxChildID)
+	if err != nil {
+		return err
+	}
+	if len(messages) == 0 {
+		return nil
+	}
+
+	for _, msg := range messages {
+		if msg.ID == "" {
+			continue
+		}
+		if _, skipped := e.failedOutboxIDs[msg.ID]; skipped {
+			continue
+		}
+
+		to := extractRecipientEmails(msg.ToRecipients)
+		cc := extractRecipientEmails(msg.CcRecipients)
+		bcc := extractRecipientEmails(msg.BccRecipients)
+
+		if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 {
+			e.logger.Warn("outbox-skipped-no-recipient", "outlookIdPrefix", safePrefix(msg.ID, 8))
+			e.bounceOutboxToDrafts(ctx, msg.ID)
+			continue
+		}
+
+		if err := e.relayOutboxMessage(ctx, msg, to, cc, bcc); err != nil {
+			e.logger.Error("outbox-send-failed",
+				"outlookIdPrefix", safePrefix(msg.ID, 8),
+				"errorType", errorType(err),
+				"status", errorStatus(err),
+			)
+			e.bounceOutboxToDrafts(ctx, msg.ID)
+			continue
+		}
+	}
+	return nil
+}
+
+func (e *Engine) relayOutboxMessage(ctx context.Context, msg graph.OutboxMessage, to, cc, bcc []string) error {
+	attachments := make([]mailcom.AttachmentInput, 0)
+	if msg.HasAttachments {
+		rawAtts, err := e.graph.ListMessageAttachments(ctx, msg.ID)
+		if err != nil {
+			return err
+		}
+		for _, att := range rawAtts {
+			if att.ODataType != "" && att.ODataType != fileAttachmentODataType {
+				continue
+			}
+			if att.ContentBytes == "" {
+				continue
+			}
+			decoded, err := base64.StdEncoding.DecodeString(att.ContentBytes)
+			if err != nil {
+				return fmt.Errorf("decode attachment base64: %w", err)
+			}
+			name := att.Name
+			if name == "" {
+				name = "attachment"
+			}
+			contentType := att.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			attachments = append(attachments, mailcom.AttachmentInput{
+				Filename:    name,
+				ContentType: contentType,
+				Data:        decoded,
+			})
+		}
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(msg.Body.ContentType))
+	if ct == "" {
+		ct = "html"
+	}
+	htmlBody := msg.Body.Content
+	if ct != "html" {
+		htmlBody = "<pre>" + htmlEscaper.Replace(msg.Body.Content) + "</pre>"
+	}
+
+	if _, err := e.mailcom.Send(ctx, mailcom.SendMailInput{
+		From:        e.cfg.MailcomEmail,
+		To:          to,
+		Cc:          cc,
+		Bcc:         bcc,
+		Subject:     msg.Subject,
+		HTMLBody:    htmlBody,
+		Attachments: attachments,
+	}); err != nil {
+		return err
+	}
+
+	if err := e.graph.DeleteMessage(ctx, msg.ID); err != nil {
+		return err
+	}
+
+	e.logger.Info("outbox-sent",
+		"toCount", len(to),
+		"ccCount", len(cc),
+		"bccCount", len(bcc),
+		"attachments", len(attachments),
+	)
+	return nil
+}
+
+func (e *Engine) bounceOutboxToDrafts(ctx context.Context, msgID string) {
+	if e.folders.DraftsChildID != "" {
+		moved, err := e.graph.MoveMessage(ctx, msgID, e.folders.DraftsChildID)
+		if err == nil && moved != nil && moved.ID != "" {
+			e.failedOutboxIDs[moved.ID] = struct{}{}
+			return
+		}
+	}
+	e.failedOutboxIDs[msgID] = struct{}{}
+}
+
+func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[string]struct{}) (bool, error) {
+	scanFolderIDs := []string{
+		e.folders.TargetID,
+		e.folders.InboxChildID,
+		e.folders.SentChildID,
+		e.folders.SpamID,
+		e.folders.ArchiveChildID,
+		e.folders.TrashChildID,
+		e.folders.ArchiveID,
+		e.folders.DeletedID,
+	}
+	byMailcomID, err := e.graph.ScanTaggedMessagesByFolders(ctx, scanFolderIDs, defaultFolderScanTop)
+	if err != nil {
+		return false, err
+	}
+
+	// 候选集 = 所有 active 条目 + 物理仍存在于 Outlook 的未入库/曾误标 deleted 条目（跳过 purged）
+	candidates := make(map[string]state.ActiveItem)
+	for _, item := range e.store.ActiveItems() {
+		candidates[item.MailcomID] = item
+	}
+	for mailcomID, remote := range byMailcomID {
+		if _, exists := candidates[mailcomID]; exists {
+			continue
+		}
+		existing, found := e.store.Get(mailcomID)
+		if !found || existing.Status == "deleted" {
+			sourceKind := existing.SourceKind
+			if sourceKind == "" {
+				sourceKind = "inbox"
+			}
+			sourceFolderID := existing.SourceFolderID
+			if sourceFolderID == "" {
+				sourceFolderID = e.mailcomInboxFolderID
+			}
+			candidates[mailcomID] = state.ActiveItem{
+				MailcomID: mailcomID,
+				Item: state.Item{
+					OutlookID:      remote.OutlookID,
+					Status:         "active",
+					SourceKind:     sourceKind,
+					SourceFolderID: sourceFolderID,
+					IsRead:         remote.IsRead,
+				},
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return false, nil
+	}
+
+	keys := make([]string, 0, len(candidates))
+	for k := range candidates {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	inboxFolderID := e.folders.InboxChildID
+	if inboxFolderID == "" {
+		inboxFolderID = e.folders.TargetID
+	}
+
+	dirty := false
+	for _, mailcomID := range keys {
+		item := candidates[mailcomID]
+		remote, ok := byMailcomID[mailcomID]
+		if !ok {
+			remote = graph.MessageState{Status: http.StatusNotFound}
+		}
+		currentOutlookID := remote.OutlookID
+		if currentOutlookID == "" {
+			currentOutlookID = item.OutlookID
+		}
+		currentKind := item.SourceKind
+		if currentKind == "" {
+			currentKind = "inbox"
+		}
+
+		// 1. 远端彻底不存在（404）
+		if remote.Status == http.StatusNotFound {
+			if currentKind == "trash" {
+				if err := e.safePermanentDeleteOnMailcom(ctx, mailcomID); err != nil {
+					return dirty, err
+				}
+				rec := item.Item
+				rec.OutlookID = currentOutlookID
+				rec.Status = "purged"
+				e.store.Set(mailcomID, rec)
+				e.logger.Info("synced-permanent-delete-404", "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			} else {
+				if e.cfg.TrashOnOutlookHardDelete {
+					if err := e.safeTrashOnMailcom(ctx, mailcomID); err != nil {
+						return dirty, err
+					}
+				}
+				rec := item.Item
+				rec.OutlookID = currentOutlookID
+				rec.Status = "deleted"
+				e.store.Set(mailcomID, rec)
+				e.logger.Info("synced-hard-delete-to-trash", "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			}
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			continue
+		}
+
+		// 2. 被移入 Outlook 内置「已删除邮件」
+		if e.folders.DeletedID != "" && remote.ParentFolderID == e.folders.DeletedID {
+			if currentKind == "trash" {
+				if err := e.safePermanentDeleteOnMailcom(ctx, mailcomID); err != nil {
+					return dirty, err
+				}
+				if err := e.graph.DeleteMessage(ctx, currentOutlookID); err != nil {
+					return dirty, err
+				}
+				rec := item.Item
+				rec.OutlookID = currentOutlookID
+				rec.Status = "purged"
+				rec.IsRead = remote.IsRead
+				e.store.Set(mailcomID, rec)
+				e.logger.Info("synced-permanent-delete", "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			} else {
+				if err := e.safeTrashOnMailcom(ctx, mailcomID); err != nil {
+					return dirty, err
+				}
+				nextOutlookID := currentOutlookID
+				nextStatus := "deleted"
+				eventName := "synced-delete-to-trash"
+				if e.folders.TrashChildID != "" {
+					moved, err := e.graph.MoveMessage(ctx, currentOutlookID, e.folders.TrashChildID)
+					if err != nil {
+						return dirty, err
+					}
+					if moved != nil && moved.ID != "" {
+						nextOutlookID = moved.ID
+					}
+					nextStatus = "active"
+					eventName = "synced-delete-redirected"
+				}
+				rec := item.Item
+				rec.OutlookID = nextOutlookID
+				rec.SourceKind = "trash"
+				rec.SourceFolderID = e.mailcomTrashFolderID
+				rec.Status = nextStatus
+				rec.IsRead = remote.IsRead
+				e.store.Set(mailcomID, rec)
+				e.logger.Info(eventName, "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			}
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			continue
+		}
+
+		// 3. 手动拖入 mailcom/Trash
+		if e.folders.TrashChildID != "" && remote.ParentFolderID == e.folders.TrashChildID && currentKind != "trash" {
+			if err := e.safeTrashOnMailcom(ctx, mailcomID); err != nil {
+				return dirty, err
+			}
+			rec := item.Item
+			rec.OutlookID = currentOutlookID
+			rec.SourceKind = "trash"
+			rec.SourceFolderID = e.mailcomTrashFolderID
+			rec.Status = "active"
+			rec.IsRead = remote.IsRead
+			e.store.Set(mailcomID, rec)
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			e.logger.Info("synced-move-to-trash", "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			continue
+		}
+
+		// 4. 归档（内置 Archive 自动重定向到 mailcom/Archive）
+		movedToBuiltinArchive := e.folders.ArchiveID != "" && remote.ParentFolderID == e.folders.ArchiveID
+		movedToMailcomArchive := e.folders.ArchiveChildID != "" && remote.ParentFolderID == e.folders.ArchiveChildID
+		if (movedToBuiltinArchive || movedToMailcomArchive) && currentKind != "archive" {
+			res, err := e.mailcom.MoveToFolder(ctx, mailcomID, e.mailcomArchiveFolderID)
+			if err != nil {
+				return dirty, err
+			}
+			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+				return dirty, err
+			}
+			nextOutlookID := currentOutlookID
+			eventName := "synced-archive-mailcom"
+			if movedToBuiltinArchive && e.folders.ArchiveChildID != "" {
+				moved, err := e.graph.MoveMessage(ctx, currentOutlookID, e.folders.ArchiveChildID)
+				if err != nil {
+					return dirty, err
+				}
+				if moved != nil && moved.ID != "" {
+					nextOutlookID = moved.ID
+				}
+				eventName = "synced-archive-redirected"
+			}
+			rec := item.Item
+			rec.OutlookID = nextOutlookID
+			rec.SourceKind = "archive"
+			rec.SourceFolderID = e.mailcomArchiveFolderID
+			rec.Status = "active"
+			rec.IsRead = remote.IsRead
+			e.store.Set(mailcomID, rec)
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			e.logger.Info(eventName, "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			continue
+		}
+
+		// 5. 标记为垃圾邮件（拖入 mailcom/Spam）
+		if e.folders.SpamID != "" && remote.ParentFolderID == e.folders.SpamID && currentKind != "spam" {
+			res, err := e.mailcom.MarkSpam(ctx, mailcomID)
+			if err != nil {
+				return dirty, err
+			}
+			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+				return dirty, err
+			}
+			rec := item.Item
+			rec.OutlookID = currentOutlookID
+			rec.SourceKind = "spam"
+			rec.SourceFolderID = e.mailcomSpamFolderID
+			rec.Status = "active"
+			rec.IsRead = remote.IsRead
+			e.store.Set(mailcomID, rec)
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			e.logger.Info("synced-move-to-spam", "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			continue
+		}
+
+		// 6. 从 Spam 或 Trash 拖回 mailcom/Inbox（取消垃圾 / 还原）
+		if inboxFolderID != "" && remote.ParentFolderID == inboxFolderID && (currentKind == "spam" || currentKind == "trash") {
+			var (
+				res mailcom.BatchUpdateResult
+				err error
+			)
+			eventName := "synced-not-spam-to-inbox"
+			if currentKind == "spam" {
+				res, err = e.mailcom.MarkNotSpam(ctx, mailcomID)
+			} else {
+				res, err = e.mailcom.MoveToFolder(ctx, mailcomID, e.mailcomInboxFolderID)
+				eventName = "synced-restore-from-trash"
+			}
+			if err != nil {
+				return dirty, err
+			}
+			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+				return dirty, err
+			}
+			rec := item.Item
+			rec.OutlookID = currentOutlookID
+			rec.SourceKind = "inbox"
+			rec.SourceFolderID = e.mailcomInboxFolderID
+			rec.Status = "active"
+			rec.IsRead = remote.IsRead
+			e.store.Set(mailcomID, rec)
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+			e.logger.Info(eventName, "mailcomIdPrefix", safePrefix(mailcomID, 8))
+			continue
+		}
+
+		// 7. 已读/未读状态同步，或仅因 Outlook ID 轮换而自愈本地 outlookId
+		if remote.IsRead != item.IsRead || currentOutlookID != item.OutlookID {
+			if remote.IsRead != item.IsRead {
+				var (
+					res mailcom.BatchUpdateResult
+					err error
+				)
+				if remote.IsRead {
+					res, err = e.mailcom.MarkRead(ctx, mailcomID)
+				} else {
+					res, err = e.mailcom.MarkUnread(ctx, mailcomID)
+				}
+				if err != nil {
+					return dirty, err
+				}
+				if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+					return dirty, err
+				}
+				e.logger.Info("synced-read-to-mailcom",
+					"mailcomIdPrefix", safePrefix(mailcomID, 8),
+					"isRead", remote.IsRead,
+				)
+			}
+			rec := item.Item
+			rec.OutlookID = currentOutlookID
+			rec.IsRead = remote.IsRead
+			e.store.Set(mailcomID, rec)
+			outlookChangedIDs[mailcomID] = struct{}{}
+			dirty = true
+		}
+	}
+
+	return dirty, nil
+}
+
+func (e *Engine) safeTrashOnMailcom(ctx context.Context, mailcomID string) error {
+	res, err := e.mailcom.MoveToTrash(ctx, mailcomID)
+	if err != nil {
+		if mailcom.IsHTTPStatus(err, http.StatusNotFound) {
+			e.logger.Warn("mailcom-trash-already-missing",
+				"mailcomIdPrefix", safePrefix(mailcomID, 8),
+				"status", http.StatusNotFound,
+			)
+			return nil
+		}
+		e.logger.Error("mailcom-trash-failed",
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+			"errorType", errorType(err),
+			"status", errorStatus(err),
+		)
+		return err
+	}
+	if mailcom.BatchItemNotFound(res, mailcomID) {
+		e.logger.Warn("mailcom-trash-already-missing",
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+			"status", http.StatusNotFound,
+		)
+		return nil
+	}
+	if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+		e.logger.Error("mailcom-trash-failed",
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+			"errorType", errorType(err),
+			"status", errorStatus(err),
+		)
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) safePermanentDeleteOnMailcom(ctx context.Context, mailcomID string) error {
+	err := e.mailcom.DeletePermanent(ctx, mailcomID)
+	if err == nil {
+		return nil
+	}
+	if mailcom.IsHTTPStatus(err, http.StatusNotFound) {
+		e.logger.Warn("mailcom-permanent-delete-already-missing",
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+		)
+		return nil
+	}
+	e.logger.Error("mailcom-permanent-delete-failed",
+		"mailcomIdPrefix", safePrefix(mailcomID, 8),
+		"errorType", errorType(err),
+		"status", errorStatus(err),
+	)
+	return err
+}
+
+func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[string]struct{}) (bool, error) {
+	globalMaxSeen := e.store.GetLastPollAt()
+	dirty := false
+	tagsAll := true
+
+	for _, source := range e.monitoredSources {
+		kindPollAt := e.store.GetLastPollAtForKind(source.kind)
+		var cutoff int64
+		if kindPollAt > 0 {
+			cutoff = clampNonNegative(kindPollAt - e.cfg.Lookback.Milliseconds())
+		}
+		kindMaxSeen := kindPollAt
+
+		resp, err := e.mailcom.ListByFolder(ctx, source.folderID, mailcom.ListMailOptions{
+			Amount:      defaultMailcomListAmount,
+			OrderBy:     "INTERNALDATE desc",
+			TagsShowAll: &tagsAll,
+		})
+		if err != nil {
+			return dirty, err
+		}
+
+		// 逆序遍历（先旧后新）
+		for i := len(resp.Mail) - 1; i >= 0; i-- {
+			msg := resp.Mail[i]
+			mailcomID := msg.ID()
+			if mailcomID == "" {
+				continue
+			}
+			msgTime := msg.TimestampMs()
+			msgRead := msg.Attribute.Read
+
+			if existing, exists := e.store.Get(mailcomID); exists {
+				if existing.Status == "active" && existing.OutlookID != "" {
+					if _, changed := outlookChangedIDs[mailcomID]; !changed && msgRead != existing.IsRead {
+						if err := e.graph.SetRead(ctx, existing.OutlookID, msgRead); err != nil {
+							return dirty, err
+						}
+						existing.IsRead = msgRead
+						e.store.Set(mailcomID, existing)
+						dirty = true
+						e.logger.Info("synced-read-to-outlook",
+							"mailcomIdPrefix", safePrefix(mailcomID, 8),
+							"isRead", msgRead,
+						)
+					}
+				}
+				continue
+			}
+
+			if cutoff > 0 && msgTime > 0 && msgTime < cutoff {
+				continue
+			}
+
+			htmlBody, err := e.mailcom.GetBody(ctx, mailcomID)
+			if err != nil {
+				return dirty, err
+			}
+
+			receivedAtMs := msgTime
+			if receivedAtMs <= 0 {
+				receivedAtMs = e.now().UnixMilli()
+			}
+			var from []string
+			if strings.TrimSpace(msg.MailHeader.From) != "" {
+				from = []string{msg.MailHeader.From}
+			}
+
+			created, err := e.graph.CreateReceivedMessage(ctx, graph.CreateReceivedMessageInput{
+				FolderID:     source.outlookFolderID,
+				MailcomID:    mailcomID,
+				From:         from,
+				To:           msg.MailHeader.To,
+				Cc:           msg.MailHeader.Cc,
+				Subject:      msg.MailHeader.Subject,
+				HTMLBody:     htmlBody,
+				ReceivedAtMs: receivedAtMs,
+				IsRead:       msgRead,
+			})
+			if err != nil {
+				return dirty, err
+			}
+
+			attCount := 0
+			for _, att := range msg.Attachments.Attachment {
+				if att.AttachmentURI == "" {
+					continue
+				}
+				attCount++
+				if size := att.ByteSize(); size > MaxSimpleAttachmentBytes {
+					e.logger.Warn("attachment-skipped-too-large",
+						"mailcomIdPrefix", safePrefix(mailcomID, 8),
+						"size", size,
+					)
+					continue
+				}
+				dl, err := e.mailcom.DownloadAttachment(ctx, mailcomID, att.AttachmentURI)
+				if err != nil {
+					return dirty, err
+				}
+				if int64(len(dl.Data)) > MaxSimpleAttachmentBytes {
+					e.logger.Warn("attachment-skipped-too-large",
+						"mailcomIdPrefix", safePrefix(mailcomID, 8),
+						"size", len(dl.Data),
+					)
+					continue
+				}
+				name := att.Filename
+				if name == "" {
+					name = dl.Filename
+				}
+				if name == "" {
+					name = "attachment"
+				}
+				contentType := att.ContentType
+				if contentType == "" {
+					contentType = dl.ContentType
+				}
+				if contentType == "" {
+					contentType = "application/octet-stream"
+				}
+				if err := e.graph.AddFileAttachment(ctx, created.ID, graph.FileAttachmentInput{
+					Name:         name,
+					ContentType:  contentType,
+					ContentBytes: base64.StdEncoding.EncodeToString(dl.Data),
+				}); err != nil {
+					return dirty, err
+				}
+			}
+
+			e.store.Set(mailcomID, state.Item{
+				OutlookID:      created.ID,
+				Status:         "active",
+				IsRead:         msgRead,
+				SourceKind:     source.kind,
+				SourceFolderID: source.folderID,
+			})
+			if msgTime > kindMaxSeen {
+				kindMaxSeen = msgTime
+			}
+			if msgTime > globalMaxSeen {
+				globalMaxSeen = msgTime
+			}
+			dirty = true
+			e.logger.Info("synced-new-mail",
+				"mailcomIdPrefix", safePrefix(mailcomID, 8),
+				"source", source.kind,
+				"attachments", attCount,
+			)
+		}
+
+		if kindMaxSeen > kindPollAt {
+			e.store.SetLastPollAtForKind(source.kind, kindMaxSeen)
+			dirty = true
+		}
+	}
+
+	if globalMaxSeen > e.store.GetLastPollAt() {
+		e.store.SetLastPollAt(globalMaxSeen)
+		dirty = true
+	}
+	return dirty, nil
+}
+
+func extractRecipientEmails(list []graph.Recipient) []string {
+	out := make([]string, 0, len(list))
+	for _, r := range list {
+		if addr := strings.TrimSpace(r.EmailAddress.Address); addr != "" {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func safePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func clampNonNegative(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func errorStatus(err error) int {
+	if err == nil {
+		return 0
+	}
+	var mcAPI *mailcom.APIError
+	if errors.As(err, &mcAPI) {
+		return mcAPI.Status
+	}
+	var mcAuth *mailcom.AuthError
+	if errors.As(err, &mcAuth) {
+		return mcAuth.Status
+	}
+	var gAPI *graph.APIError
+	if errors.As(err, &gAPI) {
+		return gAPI.Status
+	}
+	var gAuth *graph.OAuthError
+	if errors.As(err, &gAuth) {
+		return gAuth.Status
+	}
+	return 0
+}
+
+func errorType(err error) string {
+	if err == nil {
+		return ""
+	}
+	return strings.TrimPrefix(fmt.Sprintf("%T", err), "*")
+}

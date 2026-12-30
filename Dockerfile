@@ -1,21 +1,39 @@
-FROM node:22-alpine3.24 AS builder
+# syntax=docker/dockerfile:1
 
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+ARG GO_VERSION=1.24
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder
 
-FROM alpine:3.24
+RUN apk add --no-cache ca-certificates
 
-RUN apk add --no-cache libstdc++ libgcc ca-certificates \
-  && addgroup -g 1000 node \
-  && adduser -u 1000 -G node -s /sbin/nologin -D node
+WORKDIR /src
 
-COPY --from=builder /usr/local/bin/node /usr/local/bin/node
-WORKDIR /app
-COPY --from=builder /app/node_modules ./node_modules
-COPY package.json ./
-COPY src ./src
-COPY bin ./bin
+# 先拷贝依赖声明以充分利用构建缓存；若尚未提交 go.sum 则在构建阶段自动补齐校验
+COPY go.mod go.sum* ./
+RUN if [ -f go.sum ]; then go mod download; fi
 
-USER node
-CMD ["node", "src/index.mjs"]
+COPY cmd ./cmd
+COPY internal ./internal
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG APP_VERSION=dev
+
+# CGO_ENABLED=0 全静态链接；-trimpath 与 -s -w 去除路径与符号表进一步压缩体积
+RUN if [ ! -f go.sum ]; then go mod tidy; fi && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags="-s -w -X mailcom-outlook-sync/internal/config.Version=${APP_VERSION}" \
+    -o /out/mailcom-sync ./cmd/mailcom-sync
+
+# 运行阶段：完全空的 scratch，不含 shell / libc / 包管理器
+FROM scratch
+
+# 必须拷贝根证书，否则请求 mail.com / graph.microsoft.com 会报 x509 校验失败
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/mailcom-sync /mailcom-sync
+
+# 沿用原镜像 UID/GID 1000:1000，无需 /etc/passwd，直接无缝挂载现有 ./data
+USER 1000:1000
+
+ENTRYPOINT ["/mailcom-sync"]
+CMD ["run"]
