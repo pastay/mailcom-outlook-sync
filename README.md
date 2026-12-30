@@ -1,4 +1,4 @@
-# mailcom-outlook-sync (`v0.3.0`)
+# mailcom-outlook-sync (`v0.4.0`)
 
 Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver near-real-time **mail.com** email notifications and inbox actions for free accounts.
 
@@ -19,6 +19,7 @@ This project is **not** intended to be a full general-purpose bidirectional mail
 - **Parallel folder layout under Outlook `mailcom/`**:
   - `mailcom/Inbox` ← `mail.com` `INBOX` (preserves original sender, alias recipients, HTML body, and attachments up to 3 MB)
   - `mailcom/Sent` ← `mail.com` `SENT` (sent message copies from `mail.com`)
+  - `mailcom/Drafts` & `mailcom/Outbox` (optional **zero-extra-permission** sending: write drafts safely in `mailcom/Drafts`; move a draft into `mailcom/Outbox` only when ready to send via `mail.com` API; failed or recipient-less items move back to `Drafts`)
   - `mailcom/Spam` ↔ `mail.com` `SPAM` (moving between `mailcom/Inbox` and `mailcom/Spam` triggers `markSpam` / `markNotSpam`)
   - `mailcom/Archive` ↔ `mail.com` `Archive` (**archived mail never stays in Outlook's built-in `Archive`**; clicking Outlook's Archive button automatically moves the message into `mailcom/Archive` and archives it on `mail.com`)
   - `mailcom/Trash` ↔ `mail.com` `TRASH` (**deleted mail never stays in Outlook's built-in `Deleted Items`**; deleting from any `mailcom/*` folder redirects the message into `mailcom/Trash` and moves it to `mail.com` Trash; deleting it **again** from `mailcom/Trash` permanently deletes it from **both** Outlook and `mail.com`)
@@ -99,6 +100,7 @@ Logs emit structured JSON events only (including `version`) and never print mess
 - **Outlook `mailcom/` 下并列子文件夹结构**：
   - `mailcom/Inbox` ← `mail.com` `INBOX`（保留原始发件人、Alias 收件人、HTML 正文与 ≤3 MB 附件）
   - `mailcom/Sent` ← `mail.com` `SENT`（同步 `mail.com` 已发送邮件副本）
+  - `mailcom/Drafts` 与 `mailcom/Outbox`（**无需额外 `Mail.Send` 权限**的安全代发：在 `Drafts` 安心写草稿不会误发；确认发送时将其移入 `Outbox`，容器即通过 `mail.com` API 代发并清空 `Outbox`；无收件人或发送失败会自动退回 `Drafts`）
   - `mailcom/Spam` ↔ `mail.com` `SPAM`（在 `Inbox` 与 `Spam` 间拖动自动回写 `markSpam` / `markNotSpam`）
   - `mailcom/Archive` ↔ `mail.com` `Archive`（**归档邮件不会留在 Outlook 内置 `Archive`**；即使点击 Outlook 归档按钮，也会自动迁入 `mailcom/Archive` 并同步归档到 `mail.com`）
   - `mailcom/Trash` ↔ `mail.com` `TRASH`（**删除邮件不会留在 Outlook 内置「已删除邮件」**；首次删除自动迁入 `mailcom/Trash` 并移入 `mail.com` 回收站；从 `mailcom/Trash` 再次删除或 Shift+Delete，则同步从 Outlook 与 `mail.com` 彻底删除；拖回 `Inbox` 可还原）

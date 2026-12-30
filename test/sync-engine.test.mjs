@@ -15,6 +15,7 @@ function makeFakeDeps() {
   const calls = {
     trashed: [],
     purged: [],
+    sent: [],
     moved: [],
     markedRead: [],
     markedUnread: [],
@@ -30,6 +31,8 @@ function makeFakeDeps() {
     targetId: 'f-mailcom',
     inboxChildId: 'f-mailcom-inbox',
     sentChildId: 'f-mailcom-sent',
+    draftsChildId: 'f-mailcom-drafts',
+    outboxChildId: 'f-mailcom-outbox',
     spamId: 'f-mailcom-spam',
     archiveChildId: 'f-mailcom-archive',
     trashChildId: 'f-mailcom-trash',
@@ -66,6 +69,7 @@ function makeFakeDeps() {
       _byFolder: folderMessages,
       listByFolder: async (folderId) => ({ mail: folderMessages[folderId] || [] }),
       getBody: async (id) => `<p>body of ${id}</p>`,
+      send: async (payload) => { calls.sent.push(payload); return { messageId: 'sent-new' }; },
     },
     attachments: {
       listFromMessage: () => [],
@@ -84,7 +88,11 @@ function makeFakeDeps() {
 
   const graph = {
     _states: new Map(),
+    _outbox: [],
+    _attachments: new Map(),
     ensureStandardFolders: async () => folders,
+    listOutboxMessages: async () => graph._outbox,
+    listMessageAttachments: async (id) => graph._attachments.get(id) || [],
     createReceivedMessage: async (payload) => {
       calls.graphCreated.push(payload);
       return { id: `out-${payload.mailcomId}` };
@@ -100,6 +108,7 @@ function makeFakeDeps() {
   };
 
   const config = {
+    mailcomEmail: 'me@mail.com',
     outlookFolderName: 'mailcom',
     mailcomArchiveFolderName: 'Archive',
     lookbackMs: 120_000,
@@ -288,4 +297,47 @@ test('loadOptionalEnvFile loads /data/.env without overriding existing env', () 
     delete process.env.MOS_TEST_B;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('sends Outbox drafts via mail.com API and rejects recipient-less drafts back to Drafts', async () => {
+  const { engine, graph, calls } = makeFakeDeps();
+  await engine.init();
+  graph._outbox = [
+    {
+      id: 'outbox-1',
+      subject: 'Test send',
+      body: { contentType: 'html', content: '<p>Hello</p>' },
+      toRecipients: [{ emailAddress: { address: 'dest@example.com' } }],
+      ccRecipients: [],
+      bccRecipients: [],
+      hasAttachments: true,
+    },
+    {
+      id: 'outbox-empty',
+      subject: 'Missing to',
+      body: { contentType: 'text', content: 'oops' },
+      toRecipients: [],
+      ccRecipients: [],
+      bccRecipients: [],
+      hasAttachments: false,
+    },
+  ];
+  graph._attachments.set('outbox-1', [
+    { '@odata.type': '#microsoft.graph.fileAttachment', name: 'a.txt', contentType: 'text/plain', contentBytes: Buffer.from('abc').toString('base64') },
+  ]);
+
+  await engine.runCycle();
+  assert.equal(calls.sent.length, 1);
+  assert.equal(calls.sent[0].from, 'me@mail.com');
+  assert.deepEqual(calls.sent[0].to, ['dest@example.com']);
+  assert.equal(calls.sent[0].attachments.length, 1);
+  assert.deepEqual(calls.graphDeleted, ['outbox-1']);
+  assert.deepEqual(calls.graphMoved, [['outbox-empty', 'f-mailcom-drafts']]);
+});
+
+test('safeTrashOnMailcom tolerates remote 404 without throwing', async () => {
+  const { engine, mailcom } = makeFakeDeps();
+  await engine.init();
+  mailcom.actions.moveToTrash = async (id) => ({ [id]: { status: 404 } });
+  await assert.doesNotReject(() => engine.safeTrashOnMailcom('gone-1'));
 });

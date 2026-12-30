@@ -195,14 +195,30 @@ export class GraphClient {
       this.getWellKnownFolderId('deleteditems'),
       this.getWellKnownFolderId('archive'),
     ]);
-    const [inboxChildId, sentChildId, spamId, archiveChildId, trashChildId] = await Promise.all([
+    const [inboxChildId, sentChildId, draftsChildId, outboxChildId, spamId, archiveChildId, trashChildId] = await Promise.all([
       this.ensureChildFolder(targetId, 'Inbox'),
       this.ensureChildFolder(targetId, 'Sent'),
+      this.ensureChildFolder(targetId, 'Drafts'),
+      this.ensureChildFolder(targetId, 'Outbox'),
       this.ensureChildFolder(targetId, 'Spam'),
       this.ensureChildFolder(targetId, 'Archive'),
       this.ensureChildFolder(targetId, 'Trash'),
     ]);
-    return { targetId, inboxChildId, sentChildId, spamId, archiveChildId, trashChildId, deletedId, archiveId };
+    return { targetId, inboxChildId, sentChildId, draftsChildId, outboxChildId, spamId, archiveChildId, trashChildId, deletedId, archiveId };
+  }
+
+  async listOutboxMessages(folderId) {
+    const res = await this.request(
+      `/me/mailFolders/${encodeURIComponent(folderId)}/messages?$top=20&$select=id,subject,body,from,toRecipients,ccRecipients,bccRecipients,hasAttachments,isDraft`,
+    );
+    return res?.value || [];
+  }
+
+  async listMessageAttachments(messageId) {
+    const res = await this.request(
+      `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=name,contentType,contentBytes,size`,
+    );
+    return res?.value || [];
   }
 
   async moveMessage(messageId, destinationFolderId) {

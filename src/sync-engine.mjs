@@ -35,6 +35,7 @@ export class SyncEngine {
     this.mailcomSpamFolderId = null;
     this.mailcomTrashFolderId = null;
     this.monitoredSources = [];
+    this.failedOutboxIds = new Set();
   }
 
   async init() {
@@ -51,9 +52,9 @@ export class SyncEngine {
     }
     await this.stateStore.save();
     logEvent('info', 'sync-initialized', {
-      version: this.config.version || '0.3.0',
+      version: this.config.version || '0.4.0',
       outlookFolder: this.config.outlookFolderName,
-      outlookSubfolders: ['Inbox', 'Sent', 'Spam', 'Archive', 'Trash'],
+      outlookSubfolders: ['Inbox', 'Sent', 'Drafts', 'Outbox', 'Spam', 'Archive', 'Trash'],
       mailcomArchiveFolder: this.config.mailcomArchiveFolderName,
       monitoredFolders: this.monitoredSources.length,
     });
@@ -118,6 +119,9 @@ export class SyncEngine {
   async runCycle() {
     let dirty = false;
 
+    // 0. Process explicit Outbox send queue (moved from Drafts -> Outbox)
+    await this.processOutbox();
+
     // 1. Pull Outlook -> mail.com changes first (deletes, archives, spam moves, read flags)
     const outlookChangedIds = new Set();
     dirty = (await this.syncFromOutlook(outlookChangedIds)) || dirty;
@@ -126,6 +130,85 @@ export class SyncEngine {
     dirty = (await this.syncFromMailcom(outlookChangedIds)) || dirty;
 
     if (dirty) await this.stateStore.save();
+  }
+
+  async processOutbox() {
+    if (!this.folders?.outboxChildId || typeof this.graph.listOutboxMessages !== 'function') return;
+    if (typeof this.mailcom?.mail?.send !== 'function') return;
+    const messages = await this.graph.listOutboxMessages(this.folders.outboxChildId);
+    if (!messages.length) return;
+
+    const extractEmails = (list) => (list || [])
+      .map((item) => item?.emailAddress?.address?.trim())
+      .filter(Boolean);
+    const escapeHtml = (text) => String(text || '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+
+    for (const msg of messages) {
+      if (!msg?.id || this.failedOutboxIds.has(msg.id)) continue;
+      const to = extractEmails(msg.toRecipients);
+      const cc = extractEmails(msg.ccRecipients);
+      const bcc = extractEmails(msg.bccRecipients);
+
+      if (!to.length && !cc.length && !bcc.length) {
+        logEvent('warn', 'outbox-skipped-no-recipient', { outlookIdPrefix: msg.id.slice(0, 8) });
+        if (this.folders.draftsChildId && typeof this.graph.moveMessage === 'function') {
+          const moved = await this.graph.moveMessage(msg.id, this.folders.draftsChildId);
+          this.failedOutboxIds.add(moved?.id || msg.id);
+        }
+        continue;
+      }
+
+      try {
+        const attachments = [];
+        if (msg.hasAttachments && typeof this.graph.listMessageAttachments === 'function') {
+          const rawAtts = await this.graph.listMessageAttachments(msg.id);
+          for (const att of rawAtts) {
+            if (att?.['@odata.type'] && att['@odata.type'] !== '#microsoft.graph.fileAttachment') continue;
+            if (!att?.contentBytes) continue;
+            attachments.push({
+              filename: att.name || 'attachment',
+              contentType: att.contentType || 'application/octet-stream',
+              data: Buffer.from(att.contentBytes, 'base64'),
+            });
+          }
+        }
+        const contentType = String(msg.body?.contentType || 'html').toLowerCase();
+        const bodyContent = String(msg.body?.content || '');
+        const htmlBody = contentType === 'html' ? bodyContent : `<pre>${escapeHtml(bodyContent)}</pre>`;
+        const from = this.config.mailcomEmail;
+
+        await this.mailcom.mail.send({
+          from,
+          to,
+          cc,
+          bcc,
+          subject: String(msg.subject || ''),
+          htmlBody,
+          attachments,
+        });
+        if (typeof this.graph.deleteMessage === 'function') {
+          await this.graph.deleteMessage(msg.id);
+        }
+        logEvent('info', 'outbox-sent', {
+          toCount: to.length,
+          ccCount: cc.length,
+          bccCount: bcc.length,
+          attachments: attachments.length,
+        });
+      } catch (error) {
+        logEvent('error', 'outbox-send-failed', {
+          outlookIdPrefix: msg.id.slice(0, 8),
+          errorType: error?.name || 'Error',
+          status: error?.status,
+        });
+        if (this.folders.draftsChildId && typeof this.graph.moveMessage === 'function') {
+          const moved = await this.graph.moveMessage(msg.id, this.folders.draftsChildId).catch(() => null);
+          this.failedOutboxIds.add(moved?.id || msg.id);
+        } else {
+          this.failedOutboxIds.add(msg.id);
+        }
+      }
+    }
   }
 
   async syncFromOutlook(outlookChangedIds) {
@@ -282,9 +365,25 @@ export class SyncEngine {
 
   async safeTrashOnMailcom(mailcomId) {
     try {
-      assertBatchSuccess(await this.mailcom.actions.moveToTrash(mailcomId), mailcomId);
+      const result = await this.mailcom.actions.moveToTrash(mailcomId);
+      const entries = Object.entries(result || {});
+      const status = entries[0]?.[1]?.status;
+      if (entries.length === 1 && normalizeMailId(entries[0][0]) === mailcomId && status === 404) {
+        logEvent('warn', 'mailcom-trash-already-missing', { mailcomIdPrefix: mailcomId.slice(0, 8), status });
+        return;
+      }
+      assertBatchSuccess(result, mailcomId);
     } catch (error) {
-      logEvent('error', 'mailcom-trash-failed', { mailcomIdPrefix: mailcomId.slice(0, 8), errorType: error?.name || 'Error' });
+      if (error?.status === 404) {
+        logEvent('warn', 'mailcom-trash-already-missing', { mailcomIdPrefix: mailcomId.slice(0, 8), status: 404 });
+        return;
+      }
+      logEvent('error', 'mailcom-trash-failed', {
+        mailcomIdPrefix: mailcomId.slice(0, 8),
+        errorType: error?.name || 'Error',
+        status: error?.status,
+        message: error?.message,
+      });
       throw error;
     }
   }
@@ -293,7 +392,15 @@ export class SyncEngine {
     try {
       await this.mailcom.actions.deletePermanent(mailcomId);
     } catch (error) {
-      logEvent('error', 'mailcom-permanent-delete-failed', { mailcomIdPrefix: mailcomId.slice(0, 8), errorType: error?.name || 'Error' });
+      if (error?.status === 404) {
+        logEvent('warn', 'mailcom-permanent-delete-already-missing', { mailcomIdPrefix: mailcomId.slice(0, 8) });
+        return;
+      }
+      logEvent('error', 'mailcom-permanent-delete-failed', {
+        mailcomIdPrefix: mailcomId.slice(0, 8),
+        errorType: error?.name || 'Error',
+        status: error?.status,
+      });
       throw error;
     }
   }
