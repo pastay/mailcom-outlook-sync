@@ -74,6 +74,17 @@ docker compose logs -f --tail 30
 
 Logs emit structured JSON events only (including `version`) and never print message bodies, subjects, passwords, or tokens.
 
+### Sending Mail (`mailcom/Drafts` → `mailcom/Outbox`)
+
+No extra Outlook `Mail.Send` permission is required — sending uses your existing `Mail.ReadWrite` grant plus the `mail.com` mobile API:
+
+1. **Compose safely in `mailcom/Drafts`**: Create or edit your draft (recipients in `To`/`Cc`/`Bcc`, subject, HTML/plain body, and file attachments) and save it in `mailcom/Drafts`. Nothing is sent while it stays there.
+2. **Trigger send via `mailcom/Outbox`**: When you are ready to send, move the draft from `mailcom/Drafts` into **`mailcom/Outbox`**.
+3. **Automatic relay (within `SYNC_INTERVAL_SEC`)**:
+   - **On success**: The temporary item in `mailcom/Outbox` is deleted, and `mail.com`'s official sent copy appears in **`mailcom/Sent`** on the next sync.
+   - **On error / missing recipients**: The draft is automatically moved back to **`mailcom/Drafts`** and recorded in an in-memory skip list so it will not retry-spam `mail.com`. Check container logs (`outbox-send-failed` / `outbox-skipped-no-recipient`) before moving it back to `Outbox`.
+   - **Sender address**: Messages are sent using your primary `MAILCOM_EMAIL` address.
+
 ### Notes
 
 - To build locally instead of pulling from GHCR, replace `image:` with `build: .` in `compose.yaml` and run `docker compose up -d --build`.
@@ -132,6 +143,17 @@ Logs emit structured JSON events only (including `version`) and never print mess
    docker compose up -d
    docker compose logs -f --tail 30
    ```
+
+### 使用 `Drafts → Outbox` 代发邮件
+
+无需额外给 Entra ID 应用添加 `Mail.Send` 权限（沿用现有 `Mail.ReadWrite` 授权，实际通过 `mail.com` 移动端 API 发出）：
+
+1. **在 `mailcom/Drafts` 安心写草稿**：填写收件人（`To` / `Cc` / `Bcc`）、主题、正文与附件并保存至 `mailcom/Drafts`。停留在此文件夹期间**绝不会自动发送**。
+2. **移入 `mailcom/Outbox` 触发发送**：确认无误后，将该草稿从 `mailcom/Drafts` **移动至 `mailcom/Outbox`**。
+3. **自动代发与结果处理**（下一轮轮询内完成，默认 ≤15 秒）：
+   - **发送成功**：自动清理 `mailcom/Outbox` 中的临时草稿；`mail.com` 生成的正式已发送副本随后自动出现在 **`mailcom/Sent`**。
+   - **无收件人 / 发送失败**：自动退回 **`mailcom/Drafts`** 并加入内存跳过列表，避免循环重试。查看日志中的 `outbox-send-failed` / `outbox-skipped-no-recipient`，修正后可再次移入 `Outbox` 重试。
+   - **发件人地址**：代发默认使用主邮箱地址 `MAILCOM_EMAIL`。
 
 ### 使用提示
 
