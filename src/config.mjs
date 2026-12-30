@@ -13,9 +13,9 @@ export function loadOptionalEnvFile(dataDir = process.env.DATA_DIR || '/data') {
 
 export const APP_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.2.0';
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.3.0';
   } catch {
-    return '0.2.0';
+    return '0.3.0';
   }
 })();
 

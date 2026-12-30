@@ -1,4 +1,4 @@
-# mailcom-outlook-sync (`v0.2.0`)
+# mailcom-outlook-sync (`v0.3.0`)
 
 Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver near-real-time **mail.com** email notifications and inbox actions for free accounts.
 
@@ -18,10 +18,11 @@ This project is **not** intended to be a full general-purpose bidirectional mail
 
 - **Parallel folder layout under Outlook `mailcom/`**:
   - `mailcom/Inbox` ← `mail.com` `INBOX` (preserves original sender, alias recipients, HTML body, and attachments up to 3 MB)
+  - `mailcom/Sent` ← `mail.com` `SENT` (sent message copies from `mail.com`)
   - `mailcom/Spam` ↔ `mail.com` `SPAM` (moving between `mailcom/Inbox` and `mailcom/Spam` triggers `markSpam` / `markNotSpam`)
   - `mailcom/Archive` ↔ `mail.com` `Archive` (**archived mail never stays in Outlook's built-in `Archive`**; clicking Outlook's Archive button automatically moves the message into `mailcom/Archive` and archives it on `mail.com`)
-- **Delete action**: Deleting a message in Outlook (`Deleted Items` or hard delete) moves it to `Trash` on `mail.com` (reversible).
-- **Read state**: Reflects read/unread changes between Outlook and `mail.com` across `Inbox`, `Spam`, and `Archive`.
+  - `mailcom/Trash` ↔ `mail.com` `TRASH` (**deleted mail never stays in Outlook's built-in `Deleted Items`**; deleting from any `mailcom/*` folder redirects the message into `mailcom/Trash` and moves it to `mail.com` Trash; deleting it **again** from `mailcom/Trash` permanently deletes it from **both** Outlook and `mail.com`)
+- **Read state**: Reflects read/unread changes between Outlook and `mail.com` across `Inbox`, `Sent`, `Spam`, `Archive`, and `Trash`.
 - **Network & security hardening**: Zero inbound ports, IPv4-only DNS (`AF_INET`, zero `AAAA` queries) with 5-minute in-memory cache, `read_only: true`, `cap_drop: ALL`, `no-new-privileges: true`, non-root `USER node` (`1000:1000`), and multi-stage Alpine runtime image without `npm`/`yarn`/`corepack`.
 
 ### 1. Create a Microsoft Entra ID Public Client App
@@ -97,10 +98,11 @@ Logs emit structured JSON events only (including `version`) and never print mess
 
 - **Outlook `mailcom/` 下并列子文件夹结构**：
   - `mailcom/Inbox` ← `mail.com` `INBOX`（保留原始发件人、Alias 收件人、HTML 正文与 ≤3 MB 附件）
+  - `mailcom/Sent` ← `mail.com` `SENT`（同步 `mail.com` 已发送邮件副本）
   - `mailcom/Spam` ↔ `mail.com` `SPAM`（在 `Inbox` 与 `Spam` 间拖动自动回写 `markSpam` / `markNotSpam`）
   - `mailcom/Archive` ↔ `mail.com` `Archive`（**归档邮件不会留在 Outlook 内置 `Archive`**；即使点击 Outlook 归档按钮，也会自动迁入 `mailcom/Archive` 并同步归档到 `mail.com`）
-- **删除回写**：在 Outlook 中删除邮件（移入「已删除邮件」或彻底删除）后，`mail.com` 侧同步移入回收站（可逆）。
-- **已读回写**：`Inbox`、`Spam`、`Archive` 均支持已读/未读状态同步。
+  - `mailcom/Trash` ↔ `mail.com` `TRASH`（**删除邮件不会留在 Outlook 内置「已删除邮件」**；首次删除自动迁入 `mailcom/Trash` 并移入 `mail.com` 回收站；从 `mailcom/Trash` 再次删除或 Shift+Delete，则同步从 Outlook 与 `mail.com` 彻底删除；拖回 `Inbox` 可还原）
+- **已读回写**：`Inbox`、`Sent`、`Spam`、`Archive`、`Trash` 均支持已读/未读状态同步。
 - **网络与安全加固**：零入站端口、纯 IPv4 DNS（`AF_INET`，零 `AAAA` 查询）+ 5 分钟内存缓存、`read_only: true`、`cap_drop: ALL`、`no-new-privileges: true`、非 root `USER node`（`1000:1000`），多阶段 Alpine 运行镜像剔除了 `npm`/`yarn`/`corepack`。
 
 ### 快速部署

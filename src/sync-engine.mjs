@@ -31,7 +31,9 @@ export class SyncEngine {
     this.folders = null;
     this.mailcomArchiveFolderId = null;
     this.mailcomInboxFolderId = null;
+    this.mailcomSentFolderId = null;
     this.mailcomSpamFolderId = null;
+    this.mailcomTrashFolderId = null;
     this.monitoredSources = [];
   }
 
@@ -49,9 +51,9 @@ export class SyncEngine {
     }
     await this.stateStore.save();
     logEvent('info', 'sync-initialized', {
-      version: this.config.version || '0.2.0',
+      version: this.config.version || '0.3.0',
       outlookFolder: this.config.outlookFolderName,
-      outlookSubfolders: ['Inbox', 'Spam', 'Archive'],
+      outlookSubfolders: ['Inbox', 'Sent', 'Spam', 'Archive', 'Trash'],
       mailcomArchiveFolder: this.config.mailcomArchiveFolderName,
       monitoredFolders: this.monitoredSources.length,
     });
@@ -63,8 +65,14 @@ export class SyncEngine {
     if (!inbox) throw new Error('mail.com INBOX folder not found');
     this.mailcomInboxFolderId = inbox.folderIdentifier;
 
+    const sent = rawFolders.find((f) => f.attribute?.folderType?.toUpperCase() === 'SENT');
+    this.mailcomSentFolderId = sent?.folderIdentifier || null;
+
     const spam = rawFolders.find((f) => f.attribute?.folderType?.toUpperCase() === 'SPAM');
     this.mailcomSpamFolderId = spam?.folderIdentifier || null;
+
+    const trash = rawFolders.find((f) => f.attribute?.folderType?.toUpperCase() === 'TRASH');
+    this.mailcomTrashFolderId = trash?.folderIdentifier || null;
 
     let archive = rawFolders.find((f) => {
       const name = String(f.attribute?.folderName || f.attribute?.folderFullname || '').trim().toLowerCase();
@@ -80,18 +88,26 @@ export class SyncEngine {
     const sources = [
       { folderId: this.mailcomInboxFolderId, kind: 'inbox', outlookFolderId: inboxTargetId },
     ];
+    if (this.mailcomSentFolderId && this.folders.sentChildId) {
+      sources.push({ folderId: this.mailcomSentFolderId, kind: 'sent', outlookFolderId: this.folders.sentChildId });
+    }
     if (this.mailcomSpamFolderId && this.folders.spamId) {
       sources.push({ folderId: this.mailcomSpamFolderId, kind: 'spam', outlookFolderId: this.folders.spamId });
     }
     if (this.mailcomArchiveFolderId && this.folders.archiveChildId) {
       sources.push({ folderId: this.mailcomArchiveFolderId, kind: 'archive', outlookFolderId: this.folders.archiveChildId });
     }
+    if (this.mailcomTrashFolderId && this.folders.trashChildId) {
+      sources.push({ folderId: this.mailcomTrashFolderId, kind: 'trash', outlookFolderId: this.folders.trashChildId });
+    }
     if (this.config.includeCustomFolders) {
       for (const f of rawFolders) {
         const type = f.attribute?.folderType?.toUpperCase() || '';
         if (f.folderIdentifier === this.mailcomInboxFolderId) continue;
+        if (f.folderIdentifier === this.mailcomSentFolderId) continue;
         if (f.folderIdentifier === this.mailcomArchiveFolderId) continue;
         if (f.folderIdentifier === this.mailcomSpamFolderId) continue;
+        if (f.folderIdentifier === this.mailcomTrashFolderId) continue;
         if (EXCLUDED_FOLDER_TYPES.has(type)) continue;
         sources.push({ folderId: f.folderIdentifier, kind: 'inbox', outlookFolderId: inboxTargetId });
       }
@@ -124,22 +140,66 @@ export class SyncEngine {
       const currentKind = item.sourceKind || 'inbox';
 
       if (remote.status === 404) {
-        if (this.config.trashOnOutlookHardDelete) {
-          await this.safeTrashOnMailcom(item.mailcomId);
+        if (currentKind === 'trash') {
+          await this.safePermanentDeleteOnMailcom(item.mailcomId);
+          this.stateStore.set(item.mailcomId, { ...item, status: 'purged' });
+          logEvent('info', 'synced-permanent-delete-404', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        } else {
+          if (this.config.trashOnOutlookHardDelete) {
+            await this.safeTrashOnMailcom(item.mailcomId);
+          }
+          this.stateStore.set(item.mailcomId, { ...item, status: 'deleted' });
+          logEvent('info', 'synced-hard-delete-to-trash', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
         }
-        this.stateStore.set(item.mailcomId, { ...item, status: 'deleted' });
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
-        logEvent('info', 'synced-hard-delete-to-trash', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
         continue;
       }
 
       if (remote.parentFolderId === this.folders.deletedId) {
-        await this.safeTrashOnMailcom(item.mailcomId);
-        this.stateStore.set(item.mailcomId, { ...item, status: 'deleted', isRead: remote.isRead });
+        if (currentKind === 'trash') {
+          await this.safePermanentDeleteOnMailcom(item.mailcomId);
+          if (typeof this.graph.deleteMessage === 'function') {
+            await this.graph.deleteMessage(item.outlookId);
+          }
+          this.stateStore.set(item.mailcomId, { ...item, status: 'purged', isRead: remote.isRead });
+          logEvent('info', 'synced-permanent-delete', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        } else {
+          await this.safeTrashOnMailcom(item.mailcomId);
+          let nextOutlookId = item.outlookId;
+          if (this.folders.trashChildId && typeof this.graph.moveMessage === 'function') {
+            const moved = await this.graph.moveMessage(item.outlookId, this.folders.trashChildId);
+            if (moved?.id) nextOutlookId = moved.id;
+          }
+          this.stateStore.set(item.mailcomId, {
+            ...item,
+            outlookId: nextOutlookId,
+            sourceKind: 'trash',
+            sourceFolderId: this.mailcomTrashFolderId,
+            status: this.folders.trashChildId ? 'active' : 'deleted',
+            isRead: remote.isRead,
+          });
+          logEvent('info', this.folders.trashChildId ? 'synced-delete-redirected' : 'synced-delete-to-trash', {
+            mailcomIdPrefix: item.mailcomId.slice(0, 8),
+          });
+        }
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
-        logEvent('info', 'synced-delete-to-trash', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        continue;
+      }
+
+      if (this.folders.trashChildId && remote.parentFolderId === this.folders.trashChildId && currentKind !== 'trash') {
+        await this.safeTrashOnMailcom(item.mailcomId);
+        this.stateStore.set(item.mailcomId, {
+          ...item,
+          sourceKind: 'trash',
+          sourceFolderId: this.mailcomTrashFolderId,
+          status: 'active',
+          isRead: remote.isRead,
+        });
+        outlookChangedIds.add(item.mailcomId);
+        dirty = true;
+        logEvent('info', 'synced-move-to-trash', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
         continue;
       }
 
@@ -187,8 +247,12 @@ export class SyncEngine {
       }
 
       const inboxFolderId = this.folders.inboxChildId || this.folders.targetId;
-      if (remote.parentFolderId === inboxFolderId && currentKind === 'spam') {
-        assertBatchSuccess(await this.mailcom.actions.markNotSpam(item.mailcomId), item.mailcomId);
+      if (remote.parentFolderId === inboxFolderId && (currentKind === 'spam' || currentKind === 'trash')) {
+        if (currentKind === 'spam') {
+          assertBatchSuccess(await this.mailcom.actions.markNotSpam(item.mailcomId), item.mailcomId);
+        } else {
+          assertBatchSuccess(await this.mailcom.actions.moveToFolder(item.mailcomId, this.mailcomInboxFolderId), item.mailcomId);
+        }
         this.stateStore.set(item.mailcomId, {
           ...item,
           sourceKind: 'inbox',
@@ -198,7 +262,9 @@ export class SyncEngine {
         });
         outlookChangedIds.add(item.mailcomId);
         dirty = true;
-        logEvent('info', 'synced-not-spam-to-inbox', { mailcomIdPrefix: item.mailcomId.slice(0, 8) });
+        logEvent('info', currentKind === 'spam' ? 'synced-not-spam-to-inbox' : 'synced-restore-from-trash', {
+          mailcomIdPrefix: item.mailcomId.slice(0, 8),
+        });
         continue;
       }
 
@@ -219,6 +285,15 @@ export class SyncEngine {
       assertBatchSuccess(await this.mailcom.actions.moveToTrash(mailcomId), mailcomId);
     } catch (error) {
       logEvent('error', 'mailcom-trash-failed', { mailcomIdPrefix: mailcomId.slice(0, 8), errorType: error?.name || 'Error' });
+      throw error;
+    }
+  }
+
+  async safePermanentDeleteOnMailcom(mailcomId) {
+    try {
+      await this.mailcom.actions.deletePermanent(mailcomId);
+    } catch (error) {
+      logEvent('error', 'mailcom-permanent-delete-failed', { mailcomIdPrefix: mailcomId.slice(0, 8), errorType: error?.name || 'Error' });
       throw error;
     }
   }
