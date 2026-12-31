@@ -621,14 +621,16 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 			continue
 		}
 
-		// 4. 归档（内置 Archive 自动重定向到 mailcom/Archive）
+		// 4. 归档（内置 Archive 始终重定向到 mailcom/Archive，避免滞留在内置目录）
 		movedToBuiltinArchive := e.folders.ArchiveID != "" && remote.ParentFolderID == e.folders.ArchiveID
 		movedToMailcomArchive := e.folders.ArchiveChildID != "" && remote.ParentFolderID == e.folders.ArchiveChildID
-		if (movedToBuiltinArchive || movedToMailcomArchive) && currentKind != "archive" {
-			if err := e.runMailcomBatchAction(ctx, mailcomID, "archive", currentKind, func(ctx context.Context, id string) (mailcom.BatchUpdateResult, error) {
-				return e.mailcom.MoveToFolder(ctx, id, e.mailcomArchiveFolderID)
-			}); err != nil {
-				return dirty, err
+		if (movedToBuiltinArchive && e.folders.ArchiveChildID != "") || ((movedToBuiltinArchive || movedToMailcomArchive) && currentKind != "archive") {
+			if currentKind != "archive" {
+				if err := e.runMailcomBatchAction(ctx, mailcomID, "archive", currentKind, func(ctx context.Context, id string) (mailcom.BatchUpdateResult, error) {
+					return e.mailcom.MoveToFolder(ctx, id, e.mailcomArchiveFolderID)
+				}); err != nil {
+					return dirty, err
+				}
 			}
 			nextOutlookID := currentOutlookID
 			eventName := "synced-archive-mailcom"

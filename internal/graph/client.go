@@ -750,8 +750,49 @@ type batchResponseEnvelope struct {
 	} `json:"responses"`
 }
 
-// ScanTaggedMessagesByFolders 按 MAPI 扩展属性 mailcom_id 扫描指定文件夹，
+const maxScanPagesPerFolder = 50
+
+type taggedMessagesPage struct {
+	Value []struct {
+		ID                            string                        `json:"id"`
+		ParentFolderID                string                        `json:"parentFolderId"`
+		IsRead                        bool                          `json:"isRead"`
+		SingleValueExtendedProperties []SingleValueExtendedProperty `json:"singleValueExtendedProperties"`
+	} `json:"value"`
+	NextLink string `json:"@odata.nextLink"`
+}
+
+func collectTaggedMessages(page taggedMessagesPage, dst map[string]MessageState) {
+	for _, msg := range page.Value {
+		if msg.ID == "" {
+			continue
+		}
+		var mailcomID string
+		for _, prop := range msg.SingleValueExtendedProperties {
+			if prop.Value == "" {
+				continue
+			}
+			if prop.ID == "" || prop.ID == PropMailcomID {
+				mailcomID = prop.Value
+				break
+			}
+		}
+		if mailcomID == "" {
+			continue
+		}
+		dst[mailcomID] = MessageState{
+			Status:         http.StatusOK,
+			OutlookID:      msg.ID,
+			ParentFolderID: msg.ParentFolderID,
+			IsRead:         msg.IsRead,
+		}
+	}
+}
+
+// ScanTaggedMessagesByFolders 按 MAPI 扩展属性 mailcom_id 扫描指定文件夹（含 @odata.nextLink 分页），
 // 用于在 Outlook 移动/删除触发 Message ID 轮换后重新定位邮件。
+// 若 $batch 子请求出现非 2xx/404 错误（如 429 限流或 5xx）或返回缺失，立即报错中止本轮，
+// 避免下游将未扫到的邮件误判为 404 永久删除或漏掉重定向。
 func (c *Client) ScanTaggedMessagesByFolders(ctx context.Context, folderIDs []string, top int) (map[string]MessageState, error) {
 	if top <= 0 {
 		top = 100
@@ -776,6 +817,7 @@ func (c *Client) ScanTaggedMessagesByFolders(ctx context.Context, folderIDs []st
 
 	filterExpr := fmt.Sprintf("id eq '%s'", PropMailcomID)
 	encFilter := encodeURIComponent(filterExpr)
+	var nextLinks []string
 
 	for i := 0; i < len(validIDs); i += BatchChunkSize {
 		end := i + BatchChunkSize
@@ -809,45 +851,67 @@ func (c *Client) ScanTaggedMessagesByFolders(ctx context.Context, folderIDs []st
 		if err := json.Unmarshal(data, &env); err != nil {
 			return nil, err
 		}
+		seenRespIDs := make(map[string]struct{}, len(chunk))
 		for _, item := range env.Responses {
-			if item.Status < 200 || item.Status >= 300 || len(item.Body) == 0 {
+			seenRespIDs[item.ID] = struct{}{}
+			if item.Status == http.StatusNotFound {
 				continue
 			}
-			var page struct {
-				Value []struct {
-					ID                            string                        `json:"id"`
-					ParentFolderID                string                        `json:"parentFolderId"`
-					IsRead                        bool                          `json:"isRead"`
-					SingleValueExtendedProperties []SingleValueExtendedProperty `json:"singleValueExtendedProperties"`
-				} `json:"value"`
+			if item.Status < 200 || item.Status >= 300 {
+				var errEnv struct {
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				}
+				if len(item.Body) > 0 {
+					_ = json.Unmarshal(item.Body, &errEnv)
+				}
+				return nil, &APIError{
+					Status: item.Status,
+					Method: http.MethodGet,
+					Path:   "/$batch/mailFolders/messages",
+					Code:   errEnv.Error.Code,
+				}
 			}
+			if len(item.Body) == 0 {
+				continue
+			}
+			var page taggedMessagesPage
 			if err := json.Unmarshal(item.Body, &page); err != nil {
-				continue
+				return nil, err
 			}
-			for _, msg := range page.Value {
-				if msg.ID == "" {
-					continue
-				}
-				var mailcomID string
-				for _, prop := range msg.SingleValueExtendedProperties {
-					if prop.Value == "" {
-						continue
-					}
-					if prop.ID == "" || prop.ID == PropMailcomID {
-						mailcomID = prop.Value
-						break
-					}
-				}
-				if mailcomID == "" {
-					continue
-				}
-				byMailcomID[mailcomID] = MessageState{
-					Status:         http.StatusOK,
-					OutlookID:      msg.ID,
-					ParentFolderID: msg.ParentFolderID,
-					IsRead:         msg.IsRead,
-				}
+			collectTaggedMessages(page, byMailcomID)
+			if page.NextLink != "" {
+				nextLinks = append(nextLinks, page.NextLink)
 			}
+		}
+		if len(seenRespIDs) < len(chunk) {
+			return nil, fmt.Errorf("Graph /$batch scan returned %d/%d folder responses", len(seenRespIDs), len(chunk))
+		}
+	}
+
+	for _, startLink := range nextLinks {
+		link := startLink
+		for pageNum := 1; link != "" && pageNum < maxScanPagesPerFolder; pageNum++ {
+			if !strings.HasPrefix(link, GraphBase+"/") {
+				return nil, errors.New("unexpected Graph @odata.nextLink origin")
+			}
+			data, err := c.doJSON(ctx, requestOptions{
+				method: http.MethodGet,
+				path:   strings.ReplaceAll(link, " ", "%20"),
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(data) == 0 {
+				break
+			}
+			var page taggedMessagesPage
+			if err := json.Unmarshal(data, &page); err != nil {
+				return nil, err
+			}
+			collectTaggedMessages(page, byMailcomID)
+			link = page.NextLink
 		}
 	}
 	return byMailcomID, nil

@@ -709,6 +709,40 @@ func TestRunMailcomBatchActionTolerates404AndPropagatesOthers(t *testing.T) {
 	}
 }
 
+func TestArchiveAlreadyArchivedRedirectsOutOfBuiltinArchive(t *testing.T) {
+	eng, mc, gc, store, _ := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	store.Set("m-arch-again", state.Item{
+		OutlookID:      "o-arch-old",
+		Status:         "active",
+		SourceKind:     "archive",
+		SourceFolderID: "ARCH",
+		IsRead:         true,
+	})
+	gc.scanMap["m-arch-again"] = graph.MessageState{
+		Status:         200,
+		OutlookID:      "o-arch-builtin",
+		ParentFolderID: "f-archive",
+		IsRead:         true,
+	}
+
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if len(mc.moved) != 0 {
+		t.Fatalf("must not call mailcom MoveToFolder again when already archive, got %+v", mc.moved)
+	}
+	if !reflect.DeepEqual(gc.moved, [][2]string{{"o-arch-builtin", "f-mailcom-archive"}}) {
+		t.Fatalf("expected redirect to mailcom/Archive, got %v", gc.moved)
+	}
+	got, _ := store.Get("m-arch-again")
+	if got.OutlookID != "o-arch-builtin-moved" || got.SourceKind != "archive" {
+		t.Fatalf("unexpected updated item: %+v", got)
+	}
+}
+
 // --- runner.go ---
 
 type fakeRunner struct {

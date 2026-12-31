@@ -746,3 +746,54 @@ func TestEnsureStandardFoldersSingleListAnd429Retry(t *testing.T) {
 		t.Fatalf("expected Retry-After sleep 3s, got %v", recordedSleeps)
 	}
 }
+
+func TestScanTaggedMessagesByFoldersPaginationAndSubErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	sessionPath := seedSessionFile(t, Session{AccessToken: "at", RefreshToken: "rt", ExpiresAt: now.UnixMilli() + 3600_000})
+
+	// 1. @odata.nextLink pagination across pages
+	var nextCalls int
+	c := newTestClient(t, sessionPath, now, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1.0/$batch" {
+			return makeResp(200, `{"responses":[{"id":"0","status":200,"body":{"value":[{"id":"o-1","parentFolderId":"f-del","isRead":false,"singleValueExtendedProperties":[{"id":"`+PropMailcomID+`","value":"mc-1"}]}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/mailFolders/f-del/messages?$skiptoken=p2"}}]}`), nil
+		}
+		if r.URL.Path == "/v1.0/me/mailFolders/f-del/messages" && strings.Contains(r.URL.RawQuery, "$skiptoken=p2") {
+			nextCalls++
+			return makeResp(200, `{"value":[{"id":"o-2","parentFolderId":"f-del","isRead":true,"singleValueExtendedProperties":[{"id":"`+PropMailcomID+`","value":"mc-2"}]}]}`), nil
+		}
+		t.Fatalf("unexpected request: %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+		return nil, nil
+	})
+	found, err := c.ScanTaggedMessagesByFolders(ctx, []string{"f-del"}, 100)
+	if err != nil {
+		t.Fatalf("ScanTaggedMessagesByFolders pagination: %v", err)
+	}
+	if nextCalls != 1 || found["mc-1"].OutlookID != "o-1" || found["mc-2"].OutlookID != "o-2" {
+		t.Fatalf("expected both pages collected, nextCalls=%d found=%+v", nextCalls, found)
+	}
+
+	// 2. $batch sub-response 429 must fail loudly (never silently skip folder)
+	c429 := newTestClient(t, sessionPath, now, func(*http.Request) (*http.Response, error) {
+		return makeResp(200, `{"responses":[{"id":"0","status":429,"body":{"error":{"code":"ApplicationThrottled"}}}]}`), nil
+	})
+	if _, err := c429.ScanTaggedMessagesByFolders(ctx, []string{"f-del"}, 100); !IsHTTPStatus(err, 429) {
+		t.Fatalf("expected 429 APIError from batch sub-response, got %v", err)
+	}
+
+	// 3. Incomplete $batch response must fail loudly
+	cShort := newTestClient(t, sessionPath, now, func(*http.Request) (*http.Response, error) {
+		return makeResp(200, `{"responses":[{"id":"0","status":200,"body":{"value":[]}}]}`), nil
+	})
+	if _, err := cShort.ScanTaggedMessagesByFolders(ctx, []string{"f-1", "f-2"}, 100); err == nil {
+		t.Fatal("expected error for incomplete batch response")
+	}
+
+	// 4. Untrusted @odata.nextLink origin must be rejected
+	cEvil := newTestClient(t, sessionPath, now, func(*http.Request) (*http.Response, error) {
+		return makeResp(200, `{"responses":[{"id":"0","status":200,"body":{"value":[],"@odata.nextLink":"https://evil.example/steal"}}]}`), nil
+	})
+	if _, err := cEvil.ScanTaggedMessagesByFolders(ctx, []string{"f-del"}, 100); err == nil {
+		t.Fatal("expected error for untrusted nextLink origin")
+	}
+}
