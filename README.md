@@ -2,7 +2,7 @@
 
 Receive and manage free **mail.com** email through a personal **Outlook** mailbox (Microsoft Graph API).
 
-[English](#english) | [中文说明](#中文说明)
+[English](#english) | [中文说明](#中文说明) · [Docker Image (GHCR)](https://github.com/pastay/mailcom-outlook-sync/pkgs/container/mailcom-outlook-sync) · [Releases / Binaries](https://github.com/pastay/mailcom-outlook-sync/releases)
 
 ---
 
