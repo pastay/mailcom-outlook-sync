@@ -6,7 +6,7 @@
 - **目标分支**：`go-refactor`（基于 `main@1214f84` 创建，不影响线上 `main` 与 `:latest` 镜像）
 - **当前技术栈**：Go `1.24`（`CGO_ENABLED=0` 单一静态二进制 + `FROM scratch` 多阶段镜像），仅依赖 3 个 `golang.org/x/*` 扩展包
 - **更新日期**：`2026-12-30`
-- **当前阶段**：**代码与文档已全部推送，但尚未在真实 Go 工具链下编译、生成 `go.sum` 或执行测试与容器构建**
+- **当前阶段**：**已完成 `go mod tidy`、`go.sum` 生成、`go vet ./...`、`go test -race -count=1 ./...`（全绿）及 `CGO_ENABLED=0` 静态构建验证；待更新 CI 工作流、`scratch` 镜像构建与 `./data` 灰度验证**
 
 ---
 
@@ -49,15 +49,15 @@
 ### 文件与模块清单
 | 路径 | 职责说明 | 对应单元测试 | 状态 |
 | :--- | :--- | :--- | :---: |
-| `go.mod` | `module mailcom-outlook-sync`，`go 1.24`，声明 `x/net v0.33.0`、`x/sync v0.10.0`、`x/term v0.27.0` | — | 缺 `go.sum` |
-| `cmd/mailcom-sync/main.go` | 单一二进制入口、子命令分发、`umask(0o077)`、`SIGINT`/`SIGTERM` 处理（`setup mailcom` 前调用 `stop()` 恢复 `Ctrl+C`） | — | 待编译验证 |
-| `internal/config/` | `config.go`、`envfile.go`（`/data/.env` 不覆盖已有 env）、`jsonio.go`（原子写）、`logger.go`（`slog` JSON 分流） | `config_test.go` | 待跑测 |
-| `internal/netx/` | `ipv4_cache.go`（纯 Go `ip4` 查询、5m TTL、`singleflight`、失败自愈重查、`ForceAttemptHTTP2`、拦截 IPv6 字面量） | `ipv4_cache_test.go` | 待跑测 |
-| `internal/state/` | `store.go`（兼容 `v0.5.0` `state.json`、`lastPollByKind`、`Override` 置 `0`、`5000` 条已关闭裁剪、`flexInt64`） | `store_test.go` | 待跑测 |
-| `internal/mailcom/` | `constants.go`、`id.go`、`sse.go`、`session.go`（兼容 `FileSessionStore`）、`client.go`（Trinity REST、401 锁防抖、`GET folders` 探测）、`auth.go`（PKCE、`CookieJar`、`*.mail.com` 白名单、`x/net/html` TOTP 解析） | `mailcom_test.go`、`auth_test.go` | 待跑测 |
-| `internal/graph/` | `address.go`、`oauth.go`（Device Code Flow）、`client.go`（单飞刷新、ECMA-262 `encodeURIComponent`、`$batch(20)`、`ScanTaggedMessagesByFolders`、MAPI 扩展属性） | `graph_test.go` | 待跑测 |
-| `internal/syncer/` | `engine.go`（`Outbox` 代发 → Outlook 回写/ID 轮换自愈 → mail.com 拉取）、`runner.go`（指数退避+抖动、可中断 `sleep`、IPv4 Alert Webhook） | `engine_test.go` | 待跑测 |
-| `internal/cli/` | `setup_mailcom.go`（`browser` / `cli` + `x/term.ReadPassword`）、`setup_outlook.go` | `cli_test.go` | 待跑测 |
+| `go.mod` / `go.sum` | `module mailcom-outlook-sync`，`go 1.24`，声明 `x/net v0.33.0`、`x/sync v0.10.0`、`x/term v0.27.0`（`go mod tidy` 补入 `x/sys v0.28.0 // indirect`） | — | 已生成 `go.sum`（待提交） |
+| `cmd/mailcom-sync/main.go` | 单一二进制入口、子命令分发、`umask(0o077)`、`SIGINT`/`SIGTERM` 处理（`setup mailcom` 前调用 `stop()` 恢复 `Ctrl+C`） | — | 静态构建通过 |
+| `internal/config/` | `config.go`、`envfile.go`（`/data/.env` 不覆盖已有 env）、`jsonio.go`（原子写）、`logger.go`（`slog` JSON 分流） | `config_test.go` | 已通过 (`-race`, 1.033s) |
+| `internal/netx/` | `ipv4_cache.go`（纯 Go `ip4` 查询、5m TTL、`singleflight`、失败自愈重查、`ForceAttemptHTTP2`、拦截 IPv6 字面量） | `ipv4_cache_test.go` | 已通过 (`-race`, 1.080s) |
+| `internal/state/` | `store.go`（兼容 `v0.5.0` `state.json`、`lastPollByKind`、`Override` 置 `0`、`5000` 条已关闭裁剪、`flexInt64`） | `store_test.go` | 已通过 (`-race`, 1.276s) |
+| `internal/mailcom/` | `constants.go`、`id.go`、`sse.go`、`session.go`（兼容 `FileSessionStore`）、`client.go`（Trinity REST、401 锁防抖、`GET folders` 探测）、`auth.go`（PKCE、`CookieJar`、`*.mail.com` 白名单、`x/net/html` TOTP 解析） | `mailcom_test.go`、`auth_test.go` | 已通过 (`-race`, 1.169s) |
+| `internal/graph/` | `address.go`、`oauth.go`（Device Code Flow）、`client.go`（单飞刷新、ECMA-262 `encodeURIComponent`、`$batch(20)`、`ScanTaggedMessagesByFolders`、MAPI 扩展属性） | `graph_test.go` | 已通过 (`-race`, 1.185s) |
+| `internal/syncer/` | `engine.go`（`Outbox` 代发 → Outlook 回写/ID 轮换自愈 → mail.com 拉取）、`runner.go`（指数退避+抖动、可中断 `sleep`、IPv4 Alert Webhook） | `engine_test.go` | 已通过 (`-race`, 1.098s) |
+| `internal/cli/` | `setup_mailcom.go`（`browser` / `cli` + `x/term.ReadPassword`）、`setup_outlook.go` | `cli_test.go` | 已通过 (`-race`, 3.052s) |
 | `Dockerfile` | 多阶段 `FROM --platform=$BUILDPLATFORM golang:1.24-alpine` → `FROM scratch`（含 CA 证书、`USER 1000:1000`） | — | 待构建验证 |
 | `compose.yaml` | 暂指向 `:go-refactor`；移除 `tmpfs: [/tmp]`，新增 `GOMEMLIMIT=96MiB`、`mem_limit: 128m`、`stop_grace_period: 15s`、`json-file` 日志轮转 | — | 待灰度验证 |
 | `.dockerignore` / `.gitignore` | 已排除 `src`、`bin`、`test`、`*_test.go` 及构建产物 `mailcom-sync` | — | 已完成 |
@@ -69,21 +69,22 @@
 
 ## 3. 待收尾工作（按优先级执行）
 
-### P0 — 编译、补齐 `go.sum` 并跑通全量测试
-在本地检出 `go-refactor` 后执行：
+### ~~P0 — 编译、补齐 `go.sum` 并跑通全量测试~~（已于 `go1.24.3 linux/amd64` 验证通过，待提交）
+已执行并通过：
 ```bash
-git fetch origin && git checkout go-refactor
 go mod tidy
 go vet ./...
 go test -race -count=1 ./...
 CGO_ENABLED=0 go build -trimpath -o mailcom-sync ./cmd/mailcom-sync
-./mailcom-sync version
+./mailcom-sync version   # 输出: mailcom-outlook-sync 0.5.0（未加 -s -w 时体积约 9.6M）
 ```
-- **验收标准**：`go vet` 零告警、`go test -race -count=1 ./...` 全绿、生成并提交 `go.sum`。
-- **注意检查**：
-  - 本地 Go 版本是否满足 `go 1.24`；如需升级 `golang.org/x/*` 依赖补丁版，确认后一并提交 `go.mod` 与 `go.sum`。
-  - `internal/cli/cli_test.go` 中 `TestSetupOutlookFlowAndValidation` 会走最小 `2s` 轮询间隔，单测耗时约 2s 属正常。
-  - 若编译报任何小语法/导入/类型问题，直接修复并在提交中说明。
+- **实测结果**：`go vet ./...` 零告警；全部 7 个带测试包在 `-race -count=1` 下全绿（`cli` 3.052s、`config` 1.033s、`graph` 1.185s、`mailcom` 1.169s、`netx` 1.080s、`state` 1.276s、`syncer` 1.098s）。
+- **已修复问题（4 处）**：
+  1. `internal/graph/oauth.go:213`：`body.ErrorDesc` → `body.ErrorDescription`（字段名拼写错误）。
+  2. `internal/mailcom/mailcom_test.go:483`：`c.ListByFolder(...)` 补充缺失的 `ctx` 参数。
+  3. `internal/syncer/engine_test.go:289`：`MaxSimpleAttachmentBytes + 1` 显式转为 `mailcom.FlexInt64(...)`。
+  4. `internal/mailcom/id.go:12-16`：前缀正则扩展为 `^(?:\.\./|/)*.../`，修复 `"/Mail/"` 等无 ID 路径未返回 `*ValidationError` 的问题。
+- **注意**：`go mod tidy` 生成了 `go.sum` 并在 `go.mod` 中补入 `golang.org/x/sys v0.28.0 // indirect`，请一并提交。
 
 ### P0 — 更新 `.github/workflows/docker-publish.yml`
 因之前 GitHub MCP 缺少 `workflow` 权限，该文件仍是 Node.js 版本。请用以下内容覆盖推送至 `go-refactor`（确认 CI 在 `go-refactor` 上绿灯且推送出 `:go-refactor` 多架构镜像）：
@@ -219,6 +220,33 @@ docker run --rm mailcom-outlook-sync:go-test version
 - `internal/syncer/engine.go` 的 `failedOutboxIDs` 目前仅存内存，重启后若失败草稿未能移回 `Drafts` 可能会重试一次；后续可持久化进 `state.json`。
 - `internal/mailcom/auth.go` 中 `ExchangeAndroidAuthCode` 与 `client.go` 中 `(*Client).ExchangeAuthCode` 功能重叠，可按需收敛。
 
+### P2 — 代码审阅意见与修复清单（供 Gemini 修改）
+> 以下问题均已在 `go-refactor` 审阅中定位，不阻塞当前单测全绿；按建议逐项修改后请补跑 `go vet ./... && go test -race -count=1 ./...` 并勾选更新状态。
+
+- [ ] **`FlexInt64` 缺少 `NaN`/`Inf` 校验**（`internal/mailcom/client.go:74-101`）
+  - 现状：`"NaN"` / `"Inf"` 等字符串会经 `strconv.ParseFloat` 强转为 `int64`，而 `internal/state/store.go:81-83` 的 `flexInt64` 已拦截非有限浮点数。
+  - 建议：在 `*v = FlexInt64(int64(f))` 前补上 `if math.IsNaN(f) || math.IsInf(f, 0)` 返回错误，与 `state.flexInt64` 行为对齐（并补一条单测）。
+- [ ] **`CookieJar.Header` 路径前缀缺少 `/` 边界校验**（`internal/mailcom/auth.go:136`）
+  - 现状：`strings.HasPrefix(path, c.path)` 会把 Cookie path `/foo` 误匹配到 `/foobar`。
+  - 建议：改为 RFC 6265 路径匹配：`path == c.path || (strings.HasPrefix(path, c.path) && (strings.HasSuffix(c.path, "/") || path[len(c.path)] == '/'))`（可在 `auth_test.go` 补充边界用例）。
+- [ ] **Outbox 发送成功后删草稿失败的日志/语义未区分**（`internal/syncer/engine.go:344-352, 400-414`）
+  - 现状：`relayOutboxMessage` 先调 `e.mailcom.Send` 再调 `e.graph.DeleteMessage`；若发送成功但删除失败，上层会统一打 `outbox-send-failed` 并把**已发出**的邮件移回 `Drafts`（退回 `Drafts` 并加入 `failedOutboxIDs` 可避免重复发送，应保留该安全策略）。
+  - 建议：区分 `Send` 失败与删草稿失败（如返回包装/哨兵错误或拆出独立日志事件 `outbox-sent-delete-failed`），方便排查避免误判为未发出。
+- [ ] **`syncFromMailcom` 的 `attCount` 统计口径偏大**（`internal/syncer/engine.go:869-914`）
+  - 现状：`attCount++` 位于两次 `> MaxSimpleAttachmentBytes`（3 MB）跳过判断之前，因此 `synced-new-mail` 日志里的 `attachments` 包含了未实际上传的超大附件。
+  - 建议：将 `attCount++` 移至 `AddFileAttachment` 成功之后（如需保留可观测性，可另记 `attachmentsSkipped`）。
+- [ ] **重复工具函数 `isAllZeroClientID`**（`internal/config/config.go:152-163` 与 `internal/cli/setup_outlook.go:65-76`）
+  - 建议：将 `config.isAllZeroClientID` 导出为 `config.IsAllZeroClientID`，在 `internal/cli/setup_outlook.go` 中直接复用并删除重复实现。
+- [ ] **`safePrefix` 按字节截断**（`internal/syncer/engine.go:960-965`）
+  - 现状：`s[:n]` 直接切字节，虽当前 ID 多为 ASCII，但遇到多字节 UTF-8 时会截断出非法字符。
+  - 建议：按 `[]rune(s)` 截断（与 `internal/mailcom/client.go` 的 `truncateRunes` 风格一致）。
+- [ ] **（可选）CLI 吞掉 `.env` 读取错误**（`internal/cli/setup_mailcom.go:25, 93`、`internal/cli/setup_outlook.go:19`）
+  - 现状：`_, _ = config.LoadOptionalEnvFile(dataDir)` 忽略了除 `ErrNotExist` 外的 I/O 或权限错误。
+  - 建议：仅在文件不存在时静默跳过，其余错误直接返回或输出明确告警。
+- [ ] **（备忘，暂不强制修改）已知边界行为**：
+  - `CookieJar.Absorb`（`internal/mailcom/auth.go:160-239`）仅处理 `Max-Age<=0` 过期，未解析 `Expires=`，短期登录流程一般够用。
+  - `syncFromMailcom`（`internal/syncer/engine.go:854-922`）若 `CreateReceivedMessage` 成功而 `AddFileAttachment` 失败，下一轮 `syncFromOutlook` 会通过 `mailcom_id` 扩展属性认领入库（避免重复建信），但不会补传失败的附件。
+
 ---
 
 ## 4. 关键实现细节备忘（供排查参考）
@@ -235,3 +263,8 @@ docker run --rm mailcom-outlook-sync:go-test version
 ## 5. 接手记录（更新处）
 
 - `2026-12-30`：完成 Go 源码、单测、`Dockerfile`、`compose.yaml`、`README.md` 与 `HANDOFF.md` 推送至 `go-refactor`；等待桌面端执行 `go mod tidy`、跑测、替换 CI 工作流与灰度验证。
+- `2026-12-30`（审查与单测）：在 `go1.24.3 linux/amd64` 下审阅 `go-refactor` 分支全部 Go 代码并依次执行 `go mod tidy`、`go vet ./...`、`go test -race -count=1 ./...` 及 `CGO_ENABLED=0 go build -trimpath` 验证。
+  - 修复 3 处编译错误（`internal/graph/oauth.go` `ErrorDescription`、`internal/mailcom/mailcom_test.go` `ListByFolder(ctx, ...)`、`internal/syncer/engine_test.go` `mailcom.FlexInt64(...)`）及 1 处单测暴露的逻辑 bug（`internal/mailcom/id.go` 前导 `/` 前缀正则）。
+  - 复测结果：`go vet ./...` 零告警；`cli` (3.052s)、`config` (1.033s)、`graph` (1.185s)、`mailcom` (1.169s)、`netx` (1.080s)、`state` (1.276s)、`syncer` (1.098s) 全部 `-race` 通过；静态二进制输出 `mailcom-outlook-sync 0.5.0`，未 strip 体积 `9.6M`。
+  - 未删旧 Node.js 文件，未改动 `main` 分支；待提交本次改动（含 `go.mod`、`go.sum`），并继续推进 `.github/workflows/docker-publish.yml` 替换、`scratch` 镜像构建与 `./data` 灰度验证。
+  - 代码审阅意见已整理为第 3 节「`P2 — 代码审阅意见与修复清单（供 Gemini 修改）`」，供 Gemini 后续逐项修复。
