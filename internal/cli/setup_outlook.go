@@ -16,7 +16,9 @@ import (
 
 func SetupOutlook(ctx context.Context, apiClient *http.Client) error {
 	dataDir := config.EnvOrDefault("DATA_DIR", config.DefaultDataDir)
-	_, _ = config.LoadOptionalEnvFile(dataDir)
+	if _, err := config.LoadOptionalEnvFile(dataDir); err != nil {
+		return fmt.Errorf("load %s/.env: %w", dataDir, err)
+	}
 	return setupOutlook(ctx, dataDir, os.Getenv("OUTLOOK_CLIENT_ID"), os.Stdout, apiClient)
 }
 
@@ -28,7 +30,7 @@ func setupOutlook(
 	apiClient *http.Client,
 ) error {
 	clientID = strings.TrimSpace(clientID)
-	if clientID == "" || isAllZeroClientID(clientID) {
+	if clientID == "" || config.IsAllZeroClientID(clientID) {
 		return errors.New("set OUTLOOK_CLIENT_ID in environment before running setup outlook")
 	}
 
@@ -60,17 +62,4 @@ func setupOutlook(
 	}
 	fmt.Fprintf(out, "OK: Outlook OAuth session saved to %s (0600).\n", sessionPath)
 	return nil
-}
-
-func isAllZeroClientID(id string) bool {
-	stripped := strings.ReplaceAll(id, "-", "")
-	if stripped == "" {
-		return true
-	}
-	for i := 0; i < len(stripped); i++ {
-		if stripped[i] != '0' {
-			return false
-		}
-	}
-	return true
 }

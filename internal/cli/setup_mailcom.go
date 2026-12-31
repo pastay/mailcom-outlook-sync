@@ -22,7 +22,9 @@ type secretReader func(label string) (string, error)
 func SetupMailcomBrowser(ctx context.Context, authClient, apiClient *http.Client) error {
 	_ = authClient
 	dataDir := config.EnvOrDefault("DATA_DIR", config.DefaultDataDir)
-	_, _ = config.LoadOptionalEnvFile(dataDir)
+	if _, err := config.LoadOptionalEnvFile(dataDir); err != nil {
+		return fmt.Errorf("load %s/.env: %w", dataDir, err)
+	}
 	return setupMailcomBrowser(ctx, dataDir, os.Getenv("MAILCOM_EMAIL"), os.Stdin, os.Stdout, apiClient)
 }
 
@@ -90,7 +92,9 @@ func setupMailcomBrowser(
 
 func SetupMailcomCLI(ctx context.Context, authClient, apiClient *http.Client) error {
 	dataDir := config.EnvOrDefault("DATA_DIR", config.DefaultDataDir)
-	_, _ = config.LoadOptionalEnvFile(dataDir)
+	if _, err := config.LoadOptionalEnvFile(dataDir); err != nil {
+		return fmt.Errorf("load %s/.env: %w", dataDir, err)
+	}
 	return setupMailcomCLI(
 		ctx,
 		dataDir,

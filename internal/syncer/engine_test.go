@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -129,6 +130,9 @@ type fakeGraph struct {
 	outbox      []graph.OutboxMessage
 	attachments map[string][]graph.MessageAttachment
 
+	deleteErr error
+	addAttErr error
+
 	created     []graph.CreateReceivedMessageInput
 	uploadedAtt []graph.FileAttachmentInput
 	moved       [][2]string
@@ -157,6 +161,9 @@ func (g *fakeGraph) MoveMessage(_ context.Context, msgID, destID string) (*graph
 }
 
 func (g *fakeGraph) DeleteMessage(_ context.Context, msgID string) error {
+	if g.deleteErr != nil {
+		return g.deleteErr
+	}
 	g.deleted = append(g.deleted, msgID)
 	return nil
 }
@@ -167,6 +174,9 @@ func (g *fakeGraph) CreateReceivedMessage(_ context.Context, input graph.CreateR
 }
 
 func (g *fakeGraph) AddFileAttachment(_ context.Context, _ string, att graph.FileAttachmentInput) error {
+	if g.addAttErr != nil {
+		return g.addAttErr
+	}
 	g.uploadedAtt = append(g.uploadedAtt, att)
 	return nil
 }
@@ -276,6 +286,8 @@ func TestSyncNewMailcomMessagePreservesAliasAndFiltersAttachments(t *testing.T) 
 	if err := eng.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	var logBuf bytes.Buffer
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
 	store.SetLastPollAt(1_700_000_000_000)
 
 	mc.attachments["ok-att"] = []byte("hello")
@@ -286,7 +298,7 @@ func TestSyncNewMailcomMessagePreservesAliasAndFiltersAttachments(t *testing.T) 
 			MailHeader: mailcom.MailHeader{From: "Sender <s@example.com>", To: []string{"myalias@email.com"}, Subject: "Hello"},
 			Attachments: mailcom.MailAttachments{
 				Attachment: []mailcom.MailAttachment{
-					{AttachmentURI: "pre-big", Filename: "huge.bin", EstimatedSize: MaxSimpleAttachmentBytes + 1},
+					{AttachmentURI: "pre-big", Filename: "huge.bin", EstimatedSize: mailcom.FlexInt64(MaxSimpleAttachmentBytes + 1)},
 					{AttachmentURI: "post-big", Filename: "surprise.bin"},
 					{AttachmentURI: "ok-att", Filename: "small.txt", ContentType: "text/plain", EstimatedSize: 5},
 				},
@@ -308,6 +320,61 @@ func TestSyncNewMailcomMessagePreservesAliasAndFiltersAttachments(t *testing.T) 
 	}
 	if store.GetLastPollAtForKind("inbox") != 1_700_000_010_000 || store.GetLastPollAt() != 1_700_000_010_000 {
 		t.Fatalf("cursors not advanced: inbox=%d global=%d", store.GetLastPollAtForKind("inbox"), store.GetLastPollAt())
+	}
+
+	var foundLog bool
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid log json %q: %v", line, err)
+		}
+		if rec["msg"] == "synced-new-mail" {
+			foundLog = true
+			if rec["attachments"].(float64) != 1 || rec["attachmentsSkipped"].(float64) != 2 {
+				t.Fatalf("expected attachments=1 attachmentsSkipped=2, got %+v", rec)
+			}
+		}
+	}
+	if !foundLog {
+		t.Fatalf("expected synced-new-mail log, got: %s", logBuf.String())
+	}
+}
+
+func TestSyncFromMailcomPersistsBeforeAttachmentFailure(t *testing.T) {
+	eng, mc, gc, store, _ := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gc.addAttErr = errors.New("graph 500")
+	mc.byFolder["INBOX"] = []mailcom.MailMessage{
+		{
+			Attribute:  mailcom.MailAttribute{MailIdentifier: "m-att-fail", InternalDate: 1_700_000_020_000},
+			MailHeader: mailcom.MailHeader{Subject: "With att"},
+			Attachments: mailcom.MailAttachments{
+				Attachment: []mailcom.MailAttachment{
+					{AttachmentURI: "att-1", Filename: "a.txt", EstimatedSize: 2},
+				},
+			},
+		},
+	}
+
+	if err := eng.RunCycle(context.Background()); err == nil || !strings.Contains(err.Error(), "graph 500") {
+		t.Fatalf("expected graph 500 error, got %v", err)
+	}
+	if len(gc.created) != 1 || !store.Has("m-att-fail") {
+		t.Fatalf("expected message persisted despite attachment error: created=%d has=%v", len(gc.created), store.Has("m-att-fail"))
+	}
+
+	// 下一轮恢复后不应重复创建 Outlook 邮件
+	gc.addAttErr = nil
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("Cycle 2: %v", err)
+	}
+	if len(gc.created) != 1 {
+		t.Fatalf("expected no duplicate creation on retry, got created=%d", len(gc.created))
 	}
 }
 
@@ -524,6 +591,54 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 	}
 	if len(gc.moved) != prevMoves {
 		t.Fatalf("skipped outbox draft must not be re-processed")
+	}
+}
+
+func TestOutboxSentButDeleteFailedLogsDistinctEventAndBounces(t *testing.T) {
+	eng, mc, gc, _, _ := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	gc.deleteErr = errors.New("graph 503")
+	gc.outbox = []graph.OutboxMessage{
+		{
+			ID:           "ob-del-fail",
+			ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "to@example.com"}}},
+		},
+	}
+
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if len(mc.sent) != 1 {
+		t.Fatalf("expected 1 sent email, got %d", len(mc.sent))
+	}
+	if !reflect.DeepEqual(gc.moved, [][2]string{{"ob-del-fail", "f-mailcom-drafts"}}) {
+		t.Fatalf("expected bounced to Drafts, got %v", gc.moved)
+	}
+	if _, skipped := eng.failedOutboxIDs["ob-del-fail-moved"]; !skipped {
+		t.Fatalf("expected bounced draft in failedOutboxIDs, got %+v", eng.failedOutboxIDs)
+	}
+	if !strings.Contains(logBuf.String(), `"msg":"outbox-sent-delete-failed"`) {
+		t.Fatalf("expected outbox-sent-delete-failed log, got: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), `"msg":"outbox-send-failed"`) {
+		t.Fatalf("must not log outbox-send-failed when Send succeeded: %s", logBuf.String())
+	}
+}
+
+func TestSafePrefixUTF8(t *testing.T) {
+	if got := safePrefix("你好世界测试邮件", 3); got != "你好世" {
+		t.Fatalf("expected 3 runes '你好世', got %q", got)
+	}
+	if got := safePrefix("abcdef1234", 8); got != "abcdef12" {
+		t.Fatalf("expected ASCII prefix 'abcdef12', got %q", got)
+	}
+	if got := safePrefix("abc", 0); got != "" {
+		t.Fatalf("expected empty string for n=0, got %q", got)
 	}
 }
 

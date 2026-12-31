@@ -89,7 +89,7 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 	}
 
 	outlookClientID := strings.TrimSpace(val("OUTLOOK_CLIENT_ID"))
-	if outlookClientID == "" || isAllZeroClientID(outlookClientID) {
+	if outlookClientID == "" || IsAllZeroClientID(outlookClientID) {
 		return nil, errors.New("OUTLOOK_CLIENT_ID is required")
 	}
 
@@ -149,7 +149,8 @@ func Load(lookup func(string) (string, bool)) (*Config, error) {
 	}, nil
 }
 
-func isAllZeroClientID(id string) bool {
+// IsAllZeroClientID 检查 Client ID 去除连字符后是否为空或全为 '0'（占位模板值）。
+func IsAllZeroClientID(id string) bool {
 	stripped := strings.ReplaceAll(id, "-", "")
 	if stripped == "" {
 		return true

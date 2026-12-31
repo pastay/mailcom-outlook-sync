@@ -40,6 +40,13 @@ var (
 	standardSubfolders = []string{"Inbox", "Sent", "Drafts", "Outbox", "Spam", "Archive", "Trash"}
 )
 
+type outboxSentDeleteError struct {
+	err error
+}
+
+func (e *outboxSentDeleteError) Error() string { return e.err.Error() }
+func (e *outboxSentDeleteError) Unwrap() error { return e.err }
+
 type MailcomAPI interface {
 	Login(ctx context.Context) (*mailcom.TokenSession, error)
 	ListFolders(ctx context.Context) ([]mailcom.Folder, error)
@@ -342,11 +349,21 @@ func (e *Engine) processOutbox(ctx context.Context) error {
 		}
 
 		if err := e.relayOutboxMessage(ctx, msg, to, cc, bcc); err != nil {
-			e.logger.Error("outbox-send-failed",
-				"outlookIdPrefix", safePrefix(msg.ID, 8),
-				"errorType", errorType(err),
-				"status", errorStatus(err),
-			)
+			var delErr *outboxSentDeleteError
+			if errors.As(err, &delErr) {
+				e.logger.Error("outbox-sent-delete-failed",
+					"outlookIdPrefix", safePrefix(msg.ID, 8),
+					"errorType", errorType(delErr.err),
+					"status", errorStatus(delErr.err),
+				)
+			} else {
+				e.logger.Error("outbox-send-failed",
+					"outlookIdPrefix", safePrefix(msg.ID, 8),
+					"errorType", errorType(err),
+					"status", errorStatus(err),
+				)
+			}
+			// 无论 Send 失败还是发后删草稿失败，均退回 Drafts 并加入跳过集防止重复发送
 			e.bounceOutboxToDrafts(ctx, msg.ID)
 			continue
 		}
@@ -410,7 +427,7 @@ func (e *Engine) relayOutboxMessage(ctx context.Context, msg graph.OutboxMessage
 	}
 
 	if err := e.graph.DeleteMessage(ctx, msg.ID); err != nil {
-		return err
+		return &outboxSentDeleteError{err: err}
 	}
 
 	e.logger.Info("outbox-sent",
@@ -866,13 +883,24 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 				return dirty, err
 			}
 
+			// 建信成功后立即写入 state 并标记 dirty，避免后续下载/上传附件失败导致下轮重复建信。
+			e.store.Set(mailcomID, state.Item{
+				OutlookID:      created.ID,
+				Status:         "active",
+				IsRead:         msgRead,
+				SourceKind:     source.kind,
+				SourceFolderID: source.folderID,
+			})
+			dirty = true
+
 			attCount := 0
+			attSkipped := 0
 			for _, att := range msg.Attachments.Attachment {
 				if att.AttachmentURI == "" {
 					continue
 				}
-				attCount++
 				if size := att.ByteSize(); size > MaxSimpleAttachmentBytes {
+					attSkipped++
 					e.logger.Warn("attachment-skipped-too-large",
 						"mailcomIdPrefix", safePrefix(mailcomID, 8),
 						"size", size,
@@ -884,6 +912,7 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 					return dirty, err
 				}
 				if int64(len(dl.Data)) > MaxSimpleAttachmentBytes {
+					attSkipped++
 					e.logger.Warn("attachment-skipped-too-large",
 						"mailcomIdPrefix", safePrefix(mailcomID, 8),
 						"size", len(dl.Data),
@@ -911,26 +940,20 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 				}); err != nil {
 					return dirty, err
 				}
+				attCount++
 			}
 
-			e.store.Set(mailcomID, state.Item{
-				OutlookID:      created.ID,
-				Status:         "active",
-				IsRead:         msgRead,
-				SourceKind:     source.kind,
-				SourceFolderID: source.folderID,
-			})
 			if msgTime > kindMaxSeen {
 				kindMaxSeen = msgTime
 			}
 			if msgTime > globalMaxSeen {
 				globalMaxSeen = msgTime
 			}
-			dirty = true
 			e.logger.Info("synced-new-mail",
 				"mailcomIdPrefix", safePrefix(mailcomID, 8),
 				"source", source.kind,
 				"attachments", attCount,
+				"attachmentsSkipped", attSkipped,
 			)
 		}
 
@@ -958,10 +981,14 @@ func extractRecipientEmails(list []graph.Recipient) []string {
 }
 
 func safePrefix(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n]
+	return string(r[:n])
 }
 
 func clampNonNegative(v int64) int64 {
