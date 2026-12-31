@@ -351,29 +351,46 @@ func (e *Engine) processOutbox(ctx context.Context) (bool, error) {
 
 		if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 {
 			e.logger.Warn("outbox-skipped-no-recipient", "outlookIdPrefix", safePrefix(msg.ID, 8))
-			e.bounceOutboxToDrafts(ctx, msg.ID)
-			dirty = true
+			if e.bounceOutboxToDrafts(ctx, msg.ID) {
+				dirty = true
+			}
 			continue
 		}
 
 		if err := e.relayOutboxMessage(ctx, msg, to, cc, bcc); err != nil {
 			var delErr *outboxSentDeleteError
-			if errors.As(err, &delErr) {
-				e.logger.Error("outbox-sent-delete-failed",
-					"outlookIdPrefix", safePrefix(msg.ID, 8),
-					"errorType", errorType(delErr.err),
-					"status", errorStatus(delErr.err),
-				)
-			} else {
-				e.logger.Error("outbox-send-failed",
-					"outlookIdPrefix", safePrefix(msg.ID, 8),
-					"errorType", errorType(err),
-					"status", errorStatus(err),
-				)
+			isSentDeleteErr := errors.As(err, &delErr)
+			logErr := err
+			eventName := "outbox-send-failed"
+			if isSentDeleteErr {
+				logErr = delErr.err
+				eventName = "outbox-sent-delete-failed"
 			}
-			// 无论 Send 失败还是发后删草稿失败，均退回 Drafts 并持久化跳过集防止重启后重复发送
-			e.bounceOutboxToDrafts(ctx, msg.ID)
-			dirty = true
+			attrs := []any{
+				"outlookIdPrefix", safePrefix(msg.ID, 8),
+				"errorType", errorType(logErr),
+				"status", errorStatus(logErr),
+			}
+			if code := errorCode(logErr); code != "" {
+				attrs = append(attrs, "code", code)
+			}
+			e.logger.Error(eventName, attrs...)
+
+			// 无论 Send 失败还是发后删草稿失败，均尝试退回 Drafts；仅当移回失败（仍滞留 Outbox）时写入跳过集。
+			if e.bounceOutboxToDrafts(ctx, msg.ID) {
+				dirty = true
+				if isSentDeleteErr {
+					// 邮件已发出但删草稿和移回 Drafts 均失败：立即落盘，缩小强杀/OOM 导致重启重发的窗口。
+					if saveErr := e.store.Save(); saveErr != nil {
+						e.logger.Error("outbox-failed-state-save-failed",
+							"outlookIdPrefix", safePrefix(msg.ID, 8),
+							"errorType", errorType(saveErr),
+						)
+					} else {
+						dirty = false
+					}
+				}
+			}
 			continue
 		}
 	}
@@ -448,15 +465,16 @@ func (e *Engine) relayOutboxMessage(ctx context.Context, msg graph.OutboxMessage
 	return nil
 }
 
-func (e *Engine) bounceOutboxToDrafts(ctx context.Context, msgID string) {
+// bounceOutboxToDrafts 尝试将失败/无收件人草稿移回 Drafts；仅当移回失败（草稿仍滞留 Outbox）时
+// 写入 failedOutboxIds 并返回 true，避免启用 ImmutableId 时修正后再次移入 Outbox 被永久跳过。
+func (e *Engine) bounceOutboxToDrafts(ctx context.Context, msgID string) bool {
 	if e.folders.DraftsChildID != "" {
-		moved, err := e.graph.MoveMessage(ctx, msgID, e.folders.DraftsChildID)
-		if err == nil && moved != nil && moved.ID != "" {
-			e.store.AddFailedOutboxID(moved.ID)
-			return
+		if _, err := e.graph.MoveMessage(ctx, msgID, e.folders.DraftsChildID); err == nil {
+			return false
 		}
 	}
 	e.store.AddFailedOutboxID(msgID)
+	return true
 }
 
 func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[string]struct{}) (bool, error) {
@@ -698,6 +716,13 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 			}
 			if err := e.runMailcomBatchAction(ctx, mailcomID, action, currentKind, fn); err != nil {
 				return dirty, err
+			}
+			// mail.com MoveToTrash 会将服务端 read 置为 false；从 Trash 还原时若 Outlook 侧为已读，
+			// 补调一次 MarkRead，避免下一轮 syncFromMailcom 按服务端 read=false 反向标回未读。
+			if currentKind == "trash" && remote.IsRead {
+				if err := e.runMailcomBatchAction(ctx, mailcomID, "mark-read", "inbox", e.mailcom.MarkRead); err != nil {
+					return dirty, err
+				}
 			}
 			rec := item.Item
 			rec.OutlookID = currentOutlookID
