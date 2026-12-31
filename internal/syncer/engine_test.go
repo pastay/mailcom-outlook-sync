@@ -130,8 +130,11 @@ type fakeGraph struct {
 	outbox      []graph.OutboxMessage
 	attachments map[string][]graph.MessageAttachment
 
-	deleteErr error
-	addAttErr error
+	listAttErr error
+	moveErr    error
+	deleteErr  error
+	addAttErr  error
+	scanErr    error
 
 	created     []graph.CreateReceivedMessageInput
 	uploadedAtt []graph.FileAttachmentInput
@@ -152,10 +155,16 @@ func (g *fakeGraph) ListOutboxMessages(context.Context, string) ([]graph.OutboxM
 }
 
 func (g *fakeGraph) ListMessageAttachments(_ context.Context, msgID string) ([]graph.MessageAttachment, error) {
+	if g.listAttErr != nil {
+		return nil, g.listAttErr
+	}
 	return g.attachments[msgID], nil
 }
 
 func (g *fakeGraph) MoveMessage(_ context.Context, msgID, destID string) (*graph.MessageRef, error) {
+	if g.moveErr != nil {
+		return nil, g.moveErr
+	}
 	g.moved = append(g.moved, [2]string{msgID, destID})
 	return &graph.MessageRef{ID: msgID + "-moved", ParentFolderID: destID}, nil
 }
@@ -190,6 +199,9 @@ func (g *fakeGraph) SetRead(_ context.Context, msgID string, isRead bool) error 
 }
 
 func (g *fakeGraph) ScanTaggedMessagesByFolders(context.Context, []string, int) (map[string]graph.MessageState, error) {
+	if g.scanErr != nil {
+		return nil, g.scanErr
+	}
 	cp := make(map[string]graph.MessageState, len(g.scanMap))
 	for k, v := range g.scanMap {
 		cp[k] = v
@@ -201,7 +213,7 @@ func newTestDeps(t *testing.T) (*Engine, *fakeMailcom, *fakeGraph, *state.Store,
 	t.Helper()
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	cfg := &config.Config{
-		Version:                  "0.5.0",
+		Version:                  "0.6.1",
 		StatePath:                statePath,
 		MailcomEmail:             "me@mail.com",
 		OutlookFolderName:        "mailcom",
@@ -414,8 +426,8 @@ func TestSyncOutlookDeleteArchiveSpamRestoreAndRead(t *testing.T) {
 	if !reflect.DeepEqual(mc.markedSpam, []string{"m-to-spam"}) || !reflect.DeepEqual(mc.markedNotSpam, []string{"m-not-spam"}) {
 		t.Fatalf("unexpected spam calls: spam=%v notSpam=%v", mc.markedSpam, mc.markedNotSpam)
 	}
-	if !reflect.DeepEqual(mc.markedRead, []string{"m-read"}) {
-		t.Fatalf("expected markedRead [m-read], got %v", mc.markedRead)
+	if !reflect.DeepEqual(mc.markedRead, []string{"m-read", "m-restore"}) {
+		t.Fatalf("expected markedRead [m-read m-restore], got %v", mc.markedRead)
 	}
 	if !reflect.DeepEqual(gc.moved, [][2]string{{"o-arch", "f-mailcom-archive"}, {"o-del", "f-mailcom-trash"}}) {
 		t.Fatalf("unexpected graph moved: %v", gc.moved)
@@ -440,6 +452,31 @@ func TestSyncOutlookDeleteArchiveSpamRestoreAndRead(t *testing.T) {
 	}
 	if got, _ := store.Get("m-del"); got.Status != "purged" {
 		t.Fatalf("expected m-del status purged, got %+v", got)
+	}
+}
+
+func TestRestoreFromTrashRestoresReadFlagOnlyWhenRead(t *testing.T) {
+	eng, mc, gc, store, _ := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	store.Set("m-trash-read", state.Item{OutlookID: "o-tr-1", Status: "active", SourceKind: "trash", IsRead: true})
+	store.Set("m-trash-unread", state.Item{OutlookID: "o-tr-2", Status: "active", SourceKind: "trash", IsRead: false})
+
+	gc.scanMap = map[string]graph.MessageState{
+		"m-trash-read":   {Status: 200, OutlookID: "o-tr-1", ParentFolderID: "f-mailcom-inbox", IsRead: true},
+		"m-trash-unread": {Status: 200, OutlookID: "o-tr-2", ParentFolderID: "f-mailcom-inbox", IsRead: false},
+	}
+
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if !reflect.DeepEqual(mc.moved, [][2]string{{"m-trash-read", "INBOX"}, {"m-trash-unread", "INBOX"}}) {
+		t.Fatalf("expected both messages restored to INBOX, got %v", mc.moved)
+	}
+	if !reflect.DeepEqual(mc.markedRead, []string{"m-trash-read"}) {
+		t.Fatalf("expected MarkRead called only for read restored item, got %v", mc.markedRead)
 	}
 }
 
@@ -556,6 +593,8 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 	if err := eng.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	var logBuf bytes.Buffer
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
 
 	gc.outbox = []graph.OutboxMessage{
 		{
@@ -601,20 +640,49 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 	if !reflect.DeepEqual(gc.moved, [][2]string{{"outbox-empty", "f-mailcom-drafts"}}) {
 		t.Fatalf("expected empty draft bounced to Drafts, got %v", gc.moved)
 	}
+	if store.HasFailedOutboxID("outbox-empty") || store.HasFailedOutboxID("outbox-empty-moved") {
+		t.Fatalf("draft successfully moved back to Drafts must not be recorded in failedOutboxIds")
+	}
 
-	// Send 失败时应退回 Drafts 并持久化至 state.json，重启后仍跳过不再重试
-	mc.sendErr = errors.New("smtp relay down")
+	// Send 失败但成功退回 Drafts 时：不写入 failedOutboxIds，且记录 Graph error code
+	gc.listAttErr = &graph.APIError{
+		Status: http.StatusTooManyRequests,
+		Method: http.MethodGet,
+		Path:   "/me/messages/outbox-fail/attachments",
+		Code:   "ApplicationThrottled",
+	}
 	gc.outbox = []graph.OutboxMessage{
 		{
-			ID:           "outbox-fail",
-			ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "x@example.com"}}},
+			ID:             "outbox-fail",
+			HasAttachments: true,
+			ToRecipients:   []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "x@example.com"}}},
 		},
 	}
 	if err := eng.RunCycle(context.Background()); err != nil {
 		t.Fatalf("Cycle 2: %v", err)
 	}
-	if !store.HasFailedOutboxID("outbox-fail-moved") {
-		t.Fatalf("expected moved failed draft in persisted skip set")
+	if store.HasFailedOutboxID("outbox-fail") || store.HasFailedOutboxID("outbox-fail-moved") {
+		t.Fatalf("successfully bounced draft must not be recorded in failedOutboxIds")
+	}
+	if !strings.Contains(logBuf.String(), `"msg":"outbox-send-failed"`) || !strings.Contains(logBuf.String(), `"code":"ApplicationThrottled"`) {
+		t.Fatalf("expected outbox-send-failed log with Graph error code, got: %s", logBuf.String())
+	}
+
+	// 移回 Drafts 也失败（草稿滞留 Outbox）时：写入 failedOutboxIds 并持久化，重启后仍跳过
+	gc.listAttErr = nil
+	mc.sendErr = errors.New("smtp relay down")
+	gc.moveErr = errors.New("graph move failed")
+	gc.outbox = []graph.OutboxMessage{
+		{
+			ID:           "outbox-stuck",
+			ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "x@example.com"}}},
+		},
+	}
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("Cycle 3: %v", err)
+	}
+	if !store.HasFailedOutboxID("outbox-stuck") {
+		t.Fatalf("expected stuck outbox draft recorded in persisted skip set")
 	}
 
 	// 模拟进程重启：重新加载 state.json 并构造新 Engine
@@ -623,15 +691,13 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 	if err := restartedEng.Init(context.Background()); err != nil {
 		t.Fatalf("restarted Init: %v", err)
 	}
-	gc.outbox = []graph.OutboxMessage{
-		{ID: "outbox-fail-moved", ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "x@example.com"}}}},
-	}
-	prevMoves := len(gc.moved)
+	mc.sendErr = nil
+	prevSent := len(mc.sent)
 	if err := restartedEng.RunCycle(context.Background()); err != nil {
-		t.Fatalf("Cycle 3 after restart: %v", err)
+		t.Fatalf("Cycle 4 after restart: %v", err)
 	}
-	if len(gc.moved) != prevMoves {
-		t.Fatalf("persisted failed outbox draft must not be re-processed after restart")
+	if len(mc.sent) != prevSent {
+		t.Fatalf("persisted stuck outbox draft must not be re-processed after restart")
 	}
 }
 
@@ -643,7 +709,12 @@ func TestOutboxSentButDeleteFailedLogsDistinctEventAndBounces(t *testing.T) {
 	var logBuf bytes.Buffer
 	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
 
-	gc.deleteErr = errors.New("graph 503")
+	gc.deleteErr = &graph.APIError{
+		Status: http.StatusServiceUnavailable,
+		Method: http.MethodDelete,
+		Path:   "/me/messages/ob-del-fail",
+		Code:   "ServiceUnavailable",
+	}
 	gc.outbox = []graph.OutboxMessage{
 		{
 			ID:           "ob-del-fail",
@@ -660,14 +731,59 @@ func TestOutboxSentButDeleteFailedLogsDistinctEventAndBounces(t *testing.T) {
 	if !reflect.DeepEqual(gc.moved, [][2]string{{"ob-del-fail", "f-mailcom-drafts"}}) {
 		t.Fatalf("expected bounced to Drafts, got %v", gc.moved)
 	}
-	if !store.HasFailedOutboxID("ob-del-fail-moved") {
-		t.Fatalf("expected bounced draft persisted in failedOutboxIds")
+	if store.HasFailedOutboxID("ob-del-fail") || store.HasFailedOutboxID("ob-del-fail-moved") {
+		t.Fatalf("draft successfully moved out of Outbox must not be recorded in failedOutboxIds")
 	}
-	if !strings.Contains(logBuf.String(), `"msg":"outbox-sent-delete-failed"`) {
-		t.Fatalf("expected outbox-sent-delete-failed log, got: %s", logBuf.String())
+	if !strings.Contains(logBuf.String(), `"msg":"outbox-sent-delete-failed"`) ||
+		!strings.Contains(logBuf.String(), `"code":"ServiceUnavailable"`) {
+		t.Fatalf("expected outbox-sent-delete-failed log with code, got: %s", logBuf.String())
 	}
 	if strings.Contains(logBuf.String(), `"msg":"outbox-send-failed"`) {
 		t.Fatalf("must not log outbox-send-failed when Send succeeded: %s", logBuf.String())
+	}
+}
+
+func TestOutboxSentDeleteAndMoveFailedPersistsImmediately(t *testing.T) {
+	eng, mc, gc, _, cfg := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	eng.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	gc.deleteErr = &graph.APIError{
+		Status: http.StatusServiceUnavailable,
+		Method: http.MethodDelete,
+		Path:   "/me/messages/ob-stuck-sent",
+		Code:   "ServiceUnavailable",
+	}
+	gc.moveErr = errors.New("graph move 503")
+	gc.scanErr = errors.New("simulated mid-cycle failure before RunCycle end")
+	gc.outbox = []graph.OutboxMessage{
+		{
+			ID:           "ob-stuck-sent",
+			ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "to@example.com"}}},
+		},
+	}
+
+	if err := eng.RunCycle(context.Background()); err == nil || !strings.Contains(err.Error(), "simulated mid-cycle failure") {
+		t.Fatalf("expected mid-cycle scan error, got %v", err)
+	}
+	if len(mc.sent) != 1 {
+		t.Fatalf("expected 1 sent email, got %d", len(mc.sent))
+	}
+
+	// 验证在 processOutbox 内已立即原子落盘，而非依赖 RunCycle 末尾保存
+	diskStore := state.NewStore(cfg.StatePath)
+	if _, err := diskStore.Load(); err != nil {
+		t.Fatalf("reload disk state: %v", err)
+	}
+	if !diskStore.HasFailedOutboxID("ob-stuck-sent") {
+		t.Fatalf("expected ob-stuck-sent persisted immediately to state.json")
+	}
+	if !strings.Contains(logBuf.String(), `"msg":"outbox-sent-delete-failed"`) ||
+		!strings.Contains(logBuf.String(), `"code":"ServiceUnavailable"`) {
+		t.Fatalf("expected outbox-sent-delete-failed log with code, got: %s", logBuf.String())
 	}
 }
 
@@ -838,7 +954,7 @@ func TestRunnerAlertsRecoveryFolderRefreshAndGracefulShutdown(t *testing.T) {
 	})}
 
 	cfg := &config.Config{
-		Version:              "0.5.0",
+		Version:              "0.6.1",
 		SyncInterval:         15 * time.Second,
 		IncludeCustomFolders: true,
 		AlertWebhookURL:      "https://hooks.example.com/alert",
@@ -895,7 +1011,7 @@ func TestRunnerSyncCycleFailedLogsGraphErrorCode(t *testing.T) {
 	defer cancel()
 
 	cfg := &config.Config{
-		Version:      "0.6.0",
+		Version:      "0.6.1",
 		SyncInterval: 15 * time.Second,
 	}
 	fr := &fakeRunner{
