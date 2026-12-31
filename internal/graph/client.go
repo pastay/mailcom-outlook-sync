@@ -347,8 +347,8 @@ func (c *Client) GetWellKnownFolderID(ctx context.Context, name string) (string,
 }
 
 func (c *Client) EnsureFolder(ctx context.Context, displayName string) (string, error) {
-	escaped := strings.ReplaceAll(displayName, "'", "''")
-	path := fmt.Sprintf("/me/mailFolders?$filter=displayName eq '%s'&$select=id,displayName", encodeURIComponent(escaped))
+	filter := fmt.Sprintf("displayName eq '%s'", strings.ReplaceAll(displayName, "'", "''"))
+	path := fmt.Sprintf("/me/mailFolders?$filter=%s&$select=id,displayName", encodeURIComponent(filter))
 	data, err := c.doJSON(ctx, requestOptions{method: http.MethodGet, path: path})
 	if err != nil {
 		return "", err
@@ -378,11 +378,11 @@ func (c *Client) EnsureFolder(ctx context.Context, displayName string) (string, 
 }
 
 func (c *Client) EnsureChildFolder(ctx context.Context, parentFolderID, displayName string) (string, error) {
-	escaped := strings.ReplaceAll(displayName, "'", "''")
+	filter := fmt.Sprintf("displayName eq '%s'", strings.ReplaceAll(displayName, "'", "''"))
 	path := fmt.Sprintf(
-		"/me/mailFolders/%s/childFolders?$filter=displayName eq '%s'&$select=id,displayName",
+		"/me/mailFolders/%s/childFolders?$filter=%s&$select=id,displayName",
 		encodeURIComponent(parentFolderID),
-		encodeURIComponent(escaped),
+		encodeURIComponent(filter),
 	)
 	data, err := c.doJSON(ctx, requestOptions{method: http.MethodGet, path: path})
 	if err != nil {

@@ -593,13 +593,22 @@ func TestStandardFoldersOutboxAttachmentsAnd404(t *testing.T) {
 		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders/archive":
 			return makeResp(200, `{"id":"f-arch","displayName":"Archive"}`), nil
 		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders":
-			if !strings.Contains(r.URL.RawQuery, "O''Brien%20%26%20Co") {
-				t.Fatalf("expected OData quote escaping, got query: %s", r.URL.RawQuery)
+			if strings.Contains(r.URL.RawQuery, " ") {
+				t.Fatalf("RawQuery must not contain raw spaces, got: %s", r.URL.RawQuery)
+			}
+			if !strings.Contains(r.URL.RawQuery, "displayName%20eq%20'O''Brien%20%26%20Co'") {
+				t.Fatalf("expected encoded OData filter and quote escaping, got query: %s", r.URL.RawQuery)
 			}
 			return makeResp(200, `{"value":[]}`), nil
 		case r.Method == http.MethodPost && p == "/v1.0/me/mailFolders":
 			return makeResp(201, `{"id":"f-root","displayName":"O'Brien & Co"}`), nil
 		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders/f-root/childFolders":
+			if strings.Contains(r.URL.RawQuery, " ") {
+				t.Fatalf("RawQuery must not contain raw spaces, got: %s", r.URL.RawQuery)
+			}
+			if !strings.Contains(r.URL.RawQuery, "displayName%20eq%20'") {
+				t.Fatalf("expected encoded OData filter, got query: %s", r.URL.RawQuery)
+			}
 			return makeResp(200, `{"value":[]}`), nil
 		case r.Method == http.MethodPost && p == "/v1.0/me/mailFolders/f-root/childFolders":
 			var body map[string]string
