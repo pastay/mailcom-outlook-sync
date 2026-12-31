@@ -1,10 +1,6 @@
 .git
 .github
-node_modules
 data
-test
-src
-bin
 .env
 *.md
 *_test.go

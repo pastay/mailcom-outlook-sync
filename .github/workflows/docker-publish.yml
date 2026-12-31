@@ -2,7 +2,7 @@ name: Build and Publish Docker Image
 
 on:
   push:
-    branches: [main, go-refactor]
+    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -34,9 +34,6 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: |
-          if [ ! -f go.sum ]; then
-            go mod tidy
-          fi
           go vet ./...
           go test -race -count=1 ./...
 
