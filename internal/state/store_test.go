@@ -20,7 +20,7 @@ func TestLoadCompatibilityAndSchemaFallbacks(t *testing.T) {
 		t.Fatalf("missing load: %+v %v", d, err)
 	}
 
-	// 2. 兼容 v0.4.0 及更早版本（缺少 lastPollByKind）
+	// 2. 兼容 v0.4.0 及更早版本（缺少 lastPollByKind 与 failedOutboxIds）
 	oldPath := filepath.Join(dir, "v040.json")
 	oldJSON := `{
 		"version": 1,
@@ -35,7 +35,7 @@ func TestLoadCompatibilityAndSchemaFallbacks(t *testing.T) {
 	}
 	oldStore := NewStore(oldPath)
 	d, err = oldStore.Load()
-	if err != nil || d.LastPollAt != 1700000000000 || d.Folders["targetId"] != "f-root" || d.Items["m1"].OutlookID != "o1" || len(d.LastPollByKind) != 0 {
+	if err != nil || d.LastPollAt != 1700000000000 || d.Folders["targetId"] != "f-root" || d.Items["m1"].OutlookID != "o1" || len(d.LastPollByKind) != 0 || len(d.FailedOutboxIDs) != 0 {
 		t.Fatalf("v0.4.0 load failed: %+v %v", d, err)
 	}
 
@@ -183,6 +183,43 @@ func TestPruneOldClosedAt5000Limit(t *testing.T) {
 	}
 }
 
+func TestFailedOutboxIDsPersistenceAndPruning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s := NewStore(path)
+	nowMs := int64(1700000000000)
+	s.now = func() time.Time { return time.UnixMilli(nowMs) }
+
+	// 写入 505 条失败记录（超过 MaxFailedOutboxIDs=500），保存时应裁剪最旧 5 条
+	for i := 0; i < MaxFailedOutboxIDs+5; i++ {
+		nowMs = int64(1700000000000 + i)
+		s.AddFailedOutboxID(fmt.Sprintf("ob-%04d", i))
+	}
+	s.AddFailedOutboxID("") // 空 ID 忽略
+
+	if err := s.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded := NewStore(path)
+	data, err := reloaded.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(data.FailedOutboxIDs) != MaxFailedOutboxIDs {
+		t.Fatalf("expected %d failedOutboxIds after prune, got %d", MaxFailedOutboxIDs, len(data.FailedOutboxIDs))
+	}
+	for i := 0; i < 5; i++ {
+		if reloaded.HasFailedOutboxID(fmt.Sprintf("ob-%04d", i)) {
+			t.Fatalf("expected oldest failed outbox id ob-%04d pruned", i)
+		}
+	}
+	for i := 5; i < MaxFailedOutboxIDs+5; i++ {
+		if !reloaded.HasFailedOutboxID(fmt.Sprintf("ob-%04d", i)) {
+			t.Fatalf("expected newer failed outbox id ob-%04d retained", i)
+		}
+	}
+}
+
 func TestConcurrentStoreOperationsAndSave(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "state.json"))
 	var wg sync.WaitGroup
@@ -193,6 +230,7 @@ func TestConcurrentStoreOperationsAndSave(t *testing.T) {
 			id := fmt.Sprintf("m-%d", idx)
 			s.Set(id, Item{OutlookID: fmt.Sprintf("o-%d", idx), Status: "active", IsRead: idx%2 == 0})
 			s.SetLastPollAtForKind("inbox", int64(1000+idx))
+			s.AddFailedOutboxID(fmt.Sprintf("ob-%d", idx))
 			_ = s.ActiveItems()
 			if err := s.Save(); err != nil {
 				t.Errorf("concurrent Save failed: %v", err)
@@ -207,5 +245,8 @@ func TestConcurrentStoreOperationsAndSave(t *testing.T) {
 	}
 	if len(reloaded.ActiveItems()) != 16 {
 		t.Fatalf("expected 16 items persisted, got %d", len(reloaded.ActiveItems()))
+	}
+	if len(reloaded.Snapshot().FailedOutboxIDs) != 16 {
+		t.Fatalf("expected 16 failedOutboxIds persisted, got %d", len(reloaded.Snapshot().FailedOutboxIDs))
 	}
 }

@@ -750,10 +750,23 @@ func ObtainAndroidTokens(ctx context.Context, opts AndroidLoginOptions) (*TokenS
 }
 
 func ExchangeAndroidAuthCode(ctx context.Context, code, codeVerifier string, httpClient *http.Client) (*TokenSession, error) {
+	return exchangeAndroidAuthCode(ctx, code, codeVerifier, httpClient, time.Now)
+}
+
+func exchangeAndroidAuthCode(
+	ctx context.Context,
+	code string,
+	codeVerifier string,
+	httpClient *http.Client,
+	nowFn func() time.Time,
+) (*TokenSession, error) {
 	code = strings.TrimSpace(code)
 	codeVerifier = strings.TrimSpace(codeVerifier)
 	if code == "" || codeVerifier == "" {
 		return nil, &ValidationError{Message: "authorization code and code_verifier are required"}
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 
 	form := url.Values{}
@@ -771,7 +784,7 @@ func ExchangeAndroidAuthCode(ctx context.Context, code, codeVerifier string, htt
 		return nil, &AuthError{Message: "OAuth token exchange missing access_token or refresh_token"}
 	}
 
-	nowMs := time.Now().UnixMilli()
+	nowMs := nowFn().UnixMilli()
 	sess := &TokenSession{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,

@@ -119,6 +119,9 @@ func runLoop(
 				"errorType", errorType(cycleErr),
 				"status", status,
 			}
+			if code := errorCode(cycleErr); code != "" {
+				attrs = append(attrs, "code", code)
+			}
 			var mcErr *mailcom.MailComError
 			if errors.As(cycleErr, &mcErr) && mcErr.Reason != "" {
 				attrs = append(attrs, "reason", mcErr.Reason)
