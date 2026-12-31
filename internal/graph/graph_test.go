@@ -606,8 +606,8 @@ func TestStandardFoldersOutboxAttachmentsAnd404(t *testing.T) {
 			if strings.Contains(r.URL.RawQuery, " ") {
 				t.Fatalf("RawQuery must not contain raw spaces, got: %s", r.URL.RawQuery)
 			}
-			if !strings.Contains(r.URL.RawQuery, "displayName%20eq%20'") {
-				t.Fatalf("expected encoded OData filter, got query: %s", r.URL.RawQuery)
+			if !strings.Contains(r.URL.RawQuery, "$top=100") && !strings.Contains(r.URL.RawQuery, "displayName%20eq%20'") {
+				t.Fatalf("expected single-list $top=100 or encoded OData filter, got query: %s", r.URL.RawQuery)
 			}
 			return makeResp(200, `{"value":[]}`), nil
 		case r.Method == http.MethodPost && p == "/v1.0/me/mailFolders/f-root/childFolders":
@@ -647,6 +647,10 @@ func TestStandardFoldersOutboxAttachmentsAnd404(t *testing.T) {
 		t.Fatalf("unexpected standard folders: %+v", folders)
 	}
 
+	if _, err := c.EnsureChildFolder(ctx, "f-root", "Custom Name"); err != nil {
+		t.Fatalf("EnsureChildFolder: %v", err)
+	}
+
 	outbox, err := c.ListOutboxMessages(ctx, folders.OutboxChildID)
 	if err != nil || len(outbox) != 1 || outbox[0].ID != "ob-1" || !outbox[0].HasAttachments {
 		t.Fatalf("ListOutboxMessages: %+v %v", outbox, err)
@@ -677,5 +681,68 @@ func TestStandardFoldersOutboxAttachmentsAnd404(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || !IsHTTPStatus(err, 500) || apiErr.Code != "ErrorInternalServerError" {
 		t.Fatalf("expected 500 APIError with code, got %v", err)
+	}
+}
+
+func TestEnsureStandardFoldersSingleListAnd429Retry(t *testing.T) {
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	sessionPath := seedSessionFile(t, Session{AccessToken: "at", RefreshToken: "rt", ExpiresAt: now.UnixMilli() + 3600_000})
+
+	var childListCalls, childPostCalls, throttledCalls int
+	var recordedSleeps []time.Duration
+
+	c := newTestClient(t, sessionPath, now, func(r *http.Request) (*http.Response, error) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders":
+			return makeResp(200, `{"value":[{"id":"f-root","displayName":"Mailcom"}]}`), nil
+		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders/deleteditems":
+			return makeResp(200, `{"id":"f-del","displayName":"Deleted Items"}`), nil
+		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders/archive":
+			return makeResp(200, `{"id":"f-arch","displayName":"Archive"}`), nil
+		case r.Method == http.MethodGet && p == "/v1.0/me/mailFolders/f-root/childFolders":
+			childListCalls++
+			if childListCalls == 1 {
+				throttledCalls++
+				resp := makeResp(429, `{"error":{"code":"ApplicationThrottled"}}`)
+				resp.Header.Set("Retry-After", "3")
+				return resp, nil
+			}
+			return makeResp(200, `{"value":[
+				{"id":"f-in","displayName":"inbox"},
+				{"id":"f-se","displayName":"Sent"},
+				{"id":"f-dr","displayName":"Drafts"},
+				{"id":"f-ou","displayName":"Outbox"},
+				{"id":"f-sp","displayName":"Spam"},
+				{"id":"f-ar","displayName":"Archive"},
+				{"id":"f-tr","displayName":"Trash"}
+			]}`), nil
+		case r.Method == http.MethodPost:
+			childPostCalls++
+			t.Fatalf("unexpected POST when all 7 child folders exist: %s", p)
+			return nil, nil
+		default:
+			t.Fatalf("unexpected request: %s %s?%s", r.Method, p, r.URL.RawQuery)
+			return nil, nil
+		}
+	})
+	c.sleep = func(_ context.Context, d time.Duration) error {
+		recordedSleeps = append(recordedSleeps, d)
+		return nil
+	}
+
+	folders, err := c.EnsureStandardFolders(ctx, "Mailcom")
+	if err != nil {
+		t.Fatalf("EnsureStandardFolders: %v", err)
+	}
+	if folders.InboxChildID != "f-in" || folders.TrashChildID != "f-tr" || childPostCalls != 0 {
+		t.Fatalf("unexpected result: folders=%+v posts=%d", folders, childPostCalls)
+	}
+	if throttledCalls != 1 || childListCalls != 2 {
+		t.Fatalf("expected 1 retry after 429, got throttled=%d listCalls=%d", throttledCalls, childListCalls)
+	}
+	if len(recordedSleeps) != 1 || recordedSleeps[0] != 3*time.Second {
+		t.Fatalf("expected Retry-After sleep 3s, got %v", recordedSleeps)
 	}
 }

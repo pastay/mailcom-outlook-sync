@@ -23,10 +23,13 @@ const (
 	PropDeliveryTime = "SystemTime 0x0E06"
 	PropMailcomID    = "String {a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d} Name mailcom_id"
 
-	BatchChunkSize    = 20
-	tokenExpirySkewMs = 120_000
-	drainLimitBytes   = 64 * 1024
-	isoMillisLayout   = "2006-01-02T15:04:05.000Z"
+	BatchChunkSize     = 20
+	tokenExpirySkewMs  = 120_000
+	drainLimitBytes    = 64 * 1024
+	isoMillisLayout    = "2006-01-02T15:04:05.000Z"
+	maxThrottleRetries = 3
+	minRetryAfterWait  = 500 * time.Millisecond
+	maxRetryAfterWait  = 15 * time.Second
 )
 
 type APIError struct {
@@ -66,6 +69,7 @@ type Client struct {
 	sessionPath string
 	httpClient  *http.Client
 	now         func() time.Time
+	sleep       func(context.Context, time.Duration) error
 
 	mu       sync.RWMutex
 	session  *Session
@@ -89,6 +93,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		sessionPath: opts.SessionPath,
 		httpClient:  hc,
 		now:         time.Now,
+		sleep:       sleepWithContext,
 	}, nil
 }
 
@@ -377,6 +382,38 @@ func (c *Client) EnsureFolder(ctx context.Context, displayName string) (string, 
 	return created.ID, nil
 }
 
+func (c *Client) listChildFolders(ctx context.Context, parentFolderID string) ([]Folder, bool, error) {
+	path := fmt.Sprintf("/me/mailFolders/%s/childFolders?$top=100&$select=id,displayName", encodeURIComponent(parentFolderID))
+	data, err := c.doJSON(ctx, requestOptions{method: http.MethodGet, path: path})
+	if err != nil {
+		return nil, false, err
+	}
+	var list struct {
+		Value    []Folder `json:"value"`
+		NextLink string   `json:"@odata.nextLink"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, false, err
+	}
+	return list.Value, list.NextLink != "", nil
+}
+
+func (c *Client) createChildFolder(ctx context.Context, parentFolderID, displayName string) (string, error) {
+	createdData, err := c.doJSON(ctx, requestOptions{
+		method:  http.MethodPost,
+		path:    fmt.Sprintf("/me/mailFolders/%s/childFolders", encodeURIComponent(parentFolderID)),
+		payload: map[string]string{"displayName": displayName},
+	})
+	if err != nil {
+		return "", err
+	}
+	var created Folder
+	if err := json.Unmarshal(createdData, &created); err != nil {
+		return "", err
+	}
+	return created.ID, nil
+}
+
 func (c *Client) EnsureChildFolder(ctx context.Context, parentFolderID, displayName string) (string, error) {
 	filter := fmt.Sprintf("displayName eq '%s'", strings.ReplaceAll(displayName, "'", "''"))
 	path := fmt.Sprintf(
@@ -397,81 +434,66 @@ func (c *Client) EnsureChildFolder(ctx context.Context, parentFolderID, displayN
 	if len(list.Value) > 0 {
 		return list.Value[0].ID, nil
 	}
-	createdData, err := c.doJSON(ctx, requestOptions{
-		method:  http.MethodPost,
-		path:    fmt.Sprintf("/me/mailFolders/%s/childFolders", encodeURIComponent(parentFolderID)),
-		payload: map[string]string{"displayName": displayName},
-	})
-	if err != nil {
-		return "", err
-	}
-	var created Folder
-	if err := json.Unmarshal(createdData, &created); err != nil {
-		return "", err
-	}
-	return created.ID, nil
+	return c.createChildFolder(ctx, parentFolderID, displayName)
 }
 
+// EnsureStandardFolders 顺序拉取根目录与单次 childFolders 列表（避免并发 7 路请求触发 Outlook Graph 429 ApplicationThrottled）。
 func (c *Client) EnsureStandardFolders(ctx context.Context, targetFolderName string) (StandardFolders, error) {
 	var out StandardFolders
-	if err := runParallel(
-		func() error {
-			id, err := c.EnsureFolder(ctx, targetFolderName)
-			out.TargetID = id
-			return err
-		},
-		func() error {
-			id, err := c.GetWellKnownFolderID(ctx, "deleteditems")
-			out.DeletedID = id
-			return err
-		},
-		func() error {
-			id, err := c.GetWellKnownFolderID(ctx, "archive")
-			out.ArchiveID = id
-			return err
-		},
-	); err != nil {
+	var err error
+
+	if out.TargetID, err = c.EnsureFolder(ctx, targetFolderName); err != nil {
+		return StandardFolders{}, err
+	}
+	if out.DeletedID, err = c.GetWellKnownFolderID(ctx, "deleteditems"); err != nil {
+		return StandardFolders{}, err
+	}
+	if out.ArchiveID, err = c.GetWellKnownFolderID(ctx, "archive"); err != nil {
 		return StandardFolders{}, err
 	}
 
-	if err := runParallel(
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Inbox")
-			out.InboxChildID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Sent")
-			out.SentChildID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Drafts")
-			out.DraftsChildID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Outbox")
-			out.OutboxChildID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Spam")
-			out.SpamID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Archive")
-			out.ArchiveChildID = id
-			return err
-		},
-		func() error {
-			id, err := c.EnsureChildFolder(ctx, out.TargetID, "Trash")
-			out.TrashChildID = id
-			return err
-		},
-	); err != nil {
+	children, hasMore, err := c.listChildFolders(ctx, out.TargetID)
+	if err != nil {
 		return StandardFolders{}, err
+	}
+	byName := make(map[string]string, len(children))
+	for _, f := range children {
+		key := strings.ToLower(strings.TrimSpace(f.DisplayName))
+		if key != "" && f.ID != "" {
+			if _, exists := byName[key]; !exists {
+				byName[key] = f.ID
+			}
+		}
+	}
+
+	resolveChild := func(displayName string) (string, error) {
+		if id, ok := byName[strings.ToLower(displayName)]; ok {
+			return id, nil
+		}
+		if hasMore {
+			return c.EnsureChildFolder(ctx, out.TargetID, displayName)
+		}
+		return c.createChildFolder(ctx, out.TargetID, displayName)
+	}
+
+	specs := []struct {
+		name string
+		dst  *string
+	}{
+		{"Inbox", &out.InboxChildID},
+		{"Sent", &out.SentChildID},
+		{"Drafts", &out.DraftsChildID},
+		{"Outbox", &out.OutboxChildID},
+		{"Spam", &out.SpamID},
+		{"Archive", &out.ArchiveChildID},
+		{"Trash", &out.TrashChildID},
+	}
+	for _, s := range specs {
+		id, err := resolveChild(s.name)
+		if err != nil {
+			return StandardFolders{}, err
+		}
+		*s.dst = id
 	}
 	return out, nil
 }
@@ -918,7 +940,7 @@ func (c *Client) doJSON(ctx context.Context, opts requestOptions) ([]byte, error
 			return nil, err
 		}
 	}
-	return c.doRequest(ctx, opts.method, opts.path, bodyBytes, opts.allow404, false)
+	return c.doRequest(ctx, opts.method, opts.path, bodyBytes, opts.allow404, false, 0)
 }
 
 func (c *Client) doRequest(
@@ -928,6 +950,7 @@ func (c *Client) doRequest(
 	bodyBytes []byte,
 	allow404 bool,
 	retried bool,
+	throttleAttempt int,
 ) ([]byte, error) {
 	token, err := c.EnsureAccessToken(ctx)
 	if err != nil {
@@ -964,7 +987,23 @@ func (c *Client) doRequest(
 		if err := c.refreshAfterUnauthorized(ctx, token); err != nil {
 			return nil, err
 		}
-		return c.doRequest(ctx, method, path, bodyBytes, allow404, true)
+		return c.doRequest(ctx, method, path, bodyBytes, allow404, true, throttleAttempt)
+	}
+
+	if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) &&
+		throttleAttempt < maxThrottleRetries {
+		wait := parseRetryAfter(resp.Header.Get("Retry-After"), c.now(), throttleAttempt)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainLimitBytes))
+		_ = resp.Body.Close()
+
+		sleepFn := c.sleep
+		if sleepFn == nil {
+			sleepFn = sleepWithContext
+		}
+		if err := sleepFn(ctx, wait); err != nil {
+			return nil, err
+		}
+		return c.doRequest(ctx, method, path, bodyBytes, allow404, retried, throttleAttempt+1)
 	}
 
 	if allow404 && resp.StatusCode == http.StatusNotFound {
@@ -1034,21 +1073,30 @@ func redactPathQuery(path string) string {
 	return path
 }
 
-func runParallel(fns ...func() error) error {
-	var (
-		wg       sync.WaitGroup
-		firstErr error
-		errOnce  sync.Once
-	)
-	for _, fn := range fns {
-		wg.Add(1)
-		go func(f func() error) {
-			defer wg.Done()
-			if err := f(); err != nil {
-				errOnce.Do(func() { firstErr = err })
-			}
-		}(fn)
+func parseRetryAfter(header string, now time.Time, attempt int) time.Duration {
+	fallback := time.Duration(1<<attempt) * time.Second
+	raw := strings.TrimSpace(header)
+	if raw == "" {
+		return clampRetryWait(fallback)
 	}
-	wg.Wait()
-	return firstErr
+	if sec, err := strconv.Atoi(raw); err == nil {
+		if sec <= 0 {
+			return minRetryAfterWait
+		}
+		return clampRetryWait(time.Duration(sec) * time.Second)
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		return clampRetryWait(t.Sub(now))
+	}
+	return clampRetryWait(fallback)
+}
+
+func clampRetryWait(d time.Duration) time.Duration {
+	if d < minRetryAfterWait {
+		return minRetryAfterWait
+	}
+	if d > maxRetryAfterWait {
+		return maxRetryAfterWait
+	}
+	return d
 }
