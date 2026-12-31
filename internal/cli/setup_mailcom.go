@@ -19,6 +19,8 @@ import (
 
 type secretReader func(label string) (string, error)
 
+var defaultSecretReader = readTerminalSecret
+
 func SetupMailcomBrowser(ctx context.Context, authClient, apiClient *http.Client) error {
 	_ = authClient
 	dataDir := config.EnvOrDefault("DATA_DIR", config.DefaultDataDir)
@@ -101,7 +103,7 @@ func SetupMailcomCLI(ctx context.Context, authClient, apiClient *http.Client) er
 		os.Getenv("MAILCOM_EMAIL"),
 		os.Stdin,
 		os.Stdout,
-		readTerminalSecret(os.Stdout),
+		defaultSecretReader(os.Stdout),
 		authClient,
 		apiClient,
 	)

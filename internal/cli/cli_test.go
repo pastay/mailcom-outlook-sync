@@ -32,6 +32,56 @@ func makeResp(status int, ct, body string) *http.Response {
 	}
 }
 
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("Unsetenv(%s): %v", key, err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func withStdio(t *testing.T, stdinContent string, fn func() error) (string, error) {
+	t.Helper()
+
+	origIn, origOut := os.Stdin, os.Stdout
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		t.Fatalf("stdout pipe: %v", err)
+	}
+
+	if _, err := io.WriteString(inW, stdinContent); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_ = inW.Close()
+
+	os.Stdin = inR
+	os.Stdout = outW
+	defer func() {
+		os.Stdin = origIn
+		os.Stdout = origOut
+		_ = inR.Close()
+		_ = outR.Close()
+	}()
+
+	runErr := fn()
+	_ = outW.Close()
+	outBytes, _ := io.ReadAll(outR)
+	return string(outBytes), runErr
+}
+
 func TestSetupMailcomBrowserFlow(t *testing.T) {
 	dataDir := t.TempDir()
 	var out bytes.Buffer
@@ -157,4 +207,161 @@ func TestSetupOutlookFlowAndValidation(t *testing.T) {
 	if exists, err := config.ReadJSONFile(sessionPath, &saved); err != nil || !exists || saved.RefreshToken != "ms-rt" {
 		t.Fatalf("unexpected saved Outlook session: exists=%v sess=%+v err=%v", exists, saved, err)
 	}
+}
+
+func TestExportedSetupEntrypoints(t *testing.T) {
+	t.Run("SetupMailcomBrowser-loads-env-and-saves", func(t *testing.T) {
+		dataDir := t.TempDir()
+		t.Setenv("DATA_DIR", dataDir)
+		unsetEnvForTest(t, "MAILCOM_EMAIL")
+		if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("MAILCOM_EMAIL=EnvUser@mail.com\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		apiClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.URL.Host == "oauth2.mail.com" && r.URL.Path == "/token":
+				return makeResp(200, "application/json", `{"access_token":"eb-at","refresh_token":"eb-rt","expires_in":3600}`), nil
+			case strings.HasSuffix(r.URL.Path, "/folders"):
+				return makeResp(200, "application/json", `{"folders":[]}`), nil
+			default:
+				t.Fatalf("unexpected request: %s", r.URL.String())
+				return nil, nil
+			}
+		})}
+
+		out, err := withStdio(t, "code=exported-browser-code\n", func() error {
+			return SetupMailcomBrowser(context.Background(), nil, apiClient)
+		})
+		if err != nil {
+			t.Fatalf("SetupMailcomBrowser: %v", err)
+		}
+		if !strings.Contains(out, "OK: mail.com OAuth session saved") {
+			t.Fatalf("unexpected stdout: %s", out)
+		}
+		store := mailcom.NewFileSessionStore(filepath.Join(dataDir, "mailcom-session"))
+		saved, err := store.Load("envuser@mail.com")
+		if err != nil || saved == nil || saved.RefreshToken != "eb-rt" {
+			t.Fatalf("unexpected saved session: %+v %v", saved, err)
+		}
+	})
+
+	t.Run("SetupMailcomCLI-requires-tty-and-runs-with-reader", func(t *testing.T) {
+		dataDir := t.TempDir()
+		t.Setenv("DATA_DIR", dataDir)
+		unsetEnvForTest(t, "MAILCOM_EMAIL")
+		if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("MAILCOM_EMAIL=cliuser@mail.com\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 非 TTY 标准输入应被 readTerminalSecret 拦截
+		if _, err := withStdio(t, "", func() error {
+			return SetupMailcomCLI(context.Background(), nil, nil)
+		}); err == nil || !strings.Contains(err.Error(), "interactive terminal is required") {
+			t.Fatalf("expected non-TTY error, got %v", err)
+		}
+
+		// 注入 secretReader 验证完整导出入口链路
+		origReader := defaultSecretReader
+		defaultSecretReader = func(io.Writer) secretReader {
+			return func(string) (string, error) { return "secret-pass", nil }
+		}
+		t.Cleanup(func() { defaultSecretReader = origReader })
+
+		var savedState string
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.URL.Host == "oauth2.mail.com" && r.URL.Path == "/authorize":
+				savedState = r.URL.Query().Get("state")
+				resp := makeResp(303, "", "")
+				resp.Header.Set("Location", "https://auth.mail.com/loginapp/oauth2?authcode-context=c2")
+				return resp, nil
+			case r.URL.Host == "auth.mail.com" && r.URL.Path == "/loginapp/oauth2":
+				return makeResp(200, "text/html", "<html></html>"), nil
+			case r.URL.Host == "login.mail.com" && r.URL.Path == "/login":
+				resp := makeResp(303, "", "")
+				resp.Header.Set("Location", "https://oauth2.mail.com/authcode?authcode-context=c2")
+				return resp, nil
+			case r.URL.Host == "oauth2.mail.com" && r.URL.Path == "/authcode":
+				resp := makeResp(303, "", "")
+				resp.Header.Set("Location", mailcom.AndroidRedirectURI+"?code=ecli-code&state="+url.QueryEscape(savedState))
+				return resp, nil
+			case r.URL.Host == "oauth2.mail.com" && r.URL.Path == "/token":
+				return makeResp(200, "application/json", `{"access_token":"ec-at","refresh_token":"ec-rt","expires_in":3600}`), nil
+			case strings.HasSuffix(r.URL.Path, "/folders"):
+				return makeResp(200, "application/json", `{"folders":[]}`), nil
+			default:
+				t.Fatalf("unexpected request: %s", r.URL.String())
+				return nil, nil
+			}
+		})}
+
+		out, err := withStdio(t, "", func() error {
+			return SetupMailcomCLI(context.Background(), hc, hc)
+		})
+		if err != nil {
+			t.Fatalf("SetupMailcomCLI: %v", err)
+		}
+		if !strings.Contains(out, "OK: mail.com OAuth session saved") {
+			t.Fatalf("unexpected stdout: %s", out)
+		}
+		store := mailcom.NewFileSessionStore(filepath.Join(dataDir, "mailcom-session"))
+		saved, err := store.Load("cliuser@mail.com")
+		if err != nil || saved == nil || saved.RefreshToken != "ec-rt" {
+			t.Fatalf("unexpected saved session: %+v %v", saved, err)
+		}
+	})
+
+	t.Run("SetupOutlook-loads-env-and-saves", func(t *testing.T) {
+		dataDir := t.TempDir()
+		t.Setenv("DATA_DIR", dataDir)
+		unsetEnvForTest(t, "OUTLOOK_CLIENT_ID")
+		if err := os.WriteFile(filepath.Join(dataDir, ".env"), []byte("OUTLOOK_CLIENT_ID=11111111-2222-3333-4444-555555555555\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		apiClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/consumers/oauth2/v2.0/devicecode":
+				return makeResp(200, "application/json", `{"device_code":"dc-2","message":"Open https://login.microsoft.com/device","interval":1,"expires_in":60}`), nil
+			case "/consumers/oauth2/v2.0/token":
+				return makeResp(200, "application/json", `{"access_token":"ms-exp-at","refresh_token":"ms-exp-rt","expires_in":3600}`), nil
+			default:
+				t.Fatalf("unexpected request: %s", r.URL.String())
+				return nil, nil
+			}
+		})}
+
+		out, err := withStdio(t, "", func() error {
+			return SetupOutlook(context.Background(), apiClient)
+		})
+		if err != nil {
+			t.Fatalf("SetupOutlook: %v", err)
+		}
+		if !strings.Contains(out, "OK: Outlook OAuth session saved") {
+			t.Fatalf("unexpected stdout: %s", out)
+		}
+		var saved graph.Session
+		if exists, err := config.ReadJSONFile(filepath.Join(dataDir, "outlook-session.json"), &saved); err != nil || !exists || saved.RefreshToken != "ms-exp-rt" {
+			t.Fatalf("unexpected saved Outlook session: exists=%v sess=%+v err=%v", exists, saved, err)
+		}
+	})
+
+	t.Run("env-file-io-error-propagates", func(t *testing.T) {
+		dataDir := t.TempDir()
+		t.Setenv("DATA_DIR", dataDir)
+		// 将 .env 建成目录触发 os.ReadFile 错误
+		if err := os.Mkdir(filepath.Join(dataDir, ".env"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetupMailcomBrowser(context.Background(), nil, nil); err == nil || !strings.Contains(err.Error(), ".env") {
+			t.Fatalf("expected .env load error from SetupMailcomBrowser, got %v", err)
+		}
+		if err := SetupMailcomCLI(context.Background(), nil, nil); err == nil || !strings.Contains(err.Error(), ".env") {
+			t.Fatalf("expected .env load error from SetupMailcomCLI, got %v", err)
+		}
+		if err := SetupOutlook(context.Background(), nil); err == nil || !strings.Contains(err.Error(), ".env") {
+			t.Fatalf("expected .env load error from SetupOutlook, got %v", err)
+		}
+	})
 }
