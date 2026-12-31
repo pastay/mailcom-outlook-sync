@@ -487,39 +487,12 @@ func (c *Client) refreshLocked(ctx context.Context, refreshToken string) (*Token
 
 // ExchangeAuthCode 供 setup mailcom (browser/cli) 使用 PKCE code 换取 OAuth Token。
 func (c *Client) ExchangeAuthCode(ctx context.Context, code, codeVerifier string) (*TokenSession, error) {
-	code = strings.TrimSpace(code)
-	codeVerifier = strings.TrimSpace(codeVerifier)
-	if code == "" || codeVerifier == "" {
-		return nil, &ValidationError{Message: "authorization code and code_verifier are required"}
-	}
-
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	form.Set("redirect_uri", AndroidRedirectURI)
-	form.Set("client_id", AndroidClientID)
-	form.Set("code_verifier", codeVerifier)
-
-	tok, err := c.oauthToken(ctx, form)
+	sess, err := exchangeAndroidAuthCode(ctx, code, codeVerifier, c.httpClient, c.now)
 	if err != nil {
 		return nil, err
 	}
-	if tok.AccessToken == "" || tok.RefreshToken == "" {
-		return nil, &AuthError{Message: "OAuth token exchange missing access_token or refresh_token"}
-	}
-
-	nowMs := c.now().UnixMilli()
-	sess := TokenSession{
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		AccountEmail: c.email,
-		CreatedAt:    nowMs,
-		UpdatedAt:    nowMs,
-	}
-	if tok.ExpiresIn > 0 {
-		sess.ExpiresAt = nowMs + tok.ExpiresIn*1000
-	}
-	return &sess, nil
+	sess.AccountEmail = c.email
+	return sess, nil
 }
 
 func (c *Client) oauthToken(ctx context.Context, form url.Values) (*oauthTokenResponse, error) {

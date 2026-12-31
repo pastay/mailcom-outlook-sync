@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	StateVersion     = 1
-	MaxPrunedRecords = 5000
+	StateVersion       = 1
+	MaxPrunedRecords   = 5000
+	MaxFailedOutboxIDs = 500
 )
 
 type Item struct {
@@ -34,20 +35,22 @@ type ActiveItem struct {
 }
 
 type Data struct {
-	Version        int               `json:"version"`
-	LastPollAt     int64             `json:"lastPollAt"`
-	LastPollByKind map[string]int64  `json:"lastPollByKind"`
-	Folders        map[string]string `json:"folders"`
-	Items          map[string]Item   `json:"items"`
+	Version         int               `json:"version"`
+	LastPollAt      int64             `json:"lastPollAt"`
+	LastPollByKind  map[string]int64  `json:"lastPollByKind"`
+	Folders         map[string]string `json:"folders"`
+	Items           map[string]Item   `json:"items"`
+	FailedOutboxIDs map[string]int64  `json:"failedOutboxIds,omitempty"`
 }
 
 func newEmptyData() Data {
 	return Data{
-		Version:        StateVersion,
-		LastPollAt:     0,
-		LastPollByKind: make(map[string]int64),
-		Folders:        make(map[string]string),
-		Items:          make(map[string]Item),
+		Version:         StateVersion,
+		LastPollAt:      0,
+		LastPollByKind:  make(map[string]int64),
+		Folders:         make(map[string]string),
+		Items:           make(map[string]Item),
+		FailedOutboxIDs: make(map[string]int64),
 	}
 }
 
@@ -95,11 +98,12 @@ type rawItem struct {
 }
 
 type rawData struct {
-	Version        flexInt64       `json:"version"`
-	LastPollAt     flexInt64       `json:"lastPollAt"`
-	LastPollByKind json.RawMessage `json:"lastPollByKind"`
-	Folders        json.RawMessage `json:"folders"`
-	Items          json.RawMessage `json:"items"`
+	Version         flexInt64       `json:"version"`
+	LastPollAt      flexInt64       `json:"lastPollAt"`
+	LastPollByKind  json.RawMessage `json:"lastPollByKind"`
+	Folders         json.RawMessage `json:"folders"`
+	Items           json.RawMessage `json:"items"`
+	FailedOutboxIDs json.RawMessage `json:"failedOutboxIds"`
 }
 
 func isJSONObject(raw json.RawMessage) bool {
@@ -174,6 +178,18 @@ func (s *Store) Load() (Data, error) {
 					next.Folders[k] = v
 				}
 			}
+
+			if isJSONObject(raw.FailedOutboxIDs) {
+				var parsedFailed map[string]flexInt64
+				if err := json.Unmarshal(raw.FailedOutboxIDs, &parsedFailed); err != nil {
+					return Data{}, err
+				}
+				for id, ts := range parsedFailed {
+					if id != "" {
+						next.FailedOutboxIDs[id] = int64(ts)
+					}
+				}
+			}
 		}
 	}
 
@@ -219,6 +235,26 @@ func (s *Store) ActiveItems() []ActiveItem {
 		return out[i].MailcomID < out[j].MailcomID
 	})
 	return out
+}
+
+func (s *Store) HasFailedOutboxID(outlookID string) bool {
+	if outlookID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.data.FailedOutboxIDs[outlookID]
+	return ok
+}
+
+func (s *Store) AddFailedOutboxID(outlookID string) {
+	if outlookID == "" {
+		return
+	}
+	nowMs := s.now().UnixMilli()
+	s.mu.Lock()
+	s.data.FailedOutboxIDs[outlookID] = nowMs
+	s.mu.Unlock()
 }
 
 func (s *Store) GetLastPollAt() int64 {
@@ -339,6 +375,33 @@ func (s *Store) pruneOldClosedLocked() int {
 	return limit
 }
 
+// pruneFailedOutboxIDsLocked 超过 MaxFailedOutboxIDs (500) 时按失败时间升序移除最旧条目。
+func (s *Store) pruneFailedOutboxIDsLocked() int {
+	excess := len(s.data.FailedOutboxIDs) - MaxFailedOutboxIDs
+	if excess <= 0 {
+		return 0
+	}
+
+	type failedEntry struct {
+		id       string
+		failedAt int64
+	}
+	entries := make([]failedEntry, 0, len(s.data.FailedOutboxIDs))
+	for id, ts := range s.data.FailedOutboxIDs {
+		entries = append(entries, failedEntry{id: id, failedAt: ts})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].failedAt != entries[j].failedAt {
+			return entries[i].failedAt < entries[j].failedAt
+		}
+		return entries[i].id < entries[j].id
+	})
+	for i := 0; i < excess; i++ {
+		delete(s.data.FailedOutboxIDs, entries[i].id)
+	}
+	return excess
+}
+
 func (s *Store) Snapshot() Data {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -358,12 +421,17 @@ func (s *Store) snapshotLocked() Data {
 	for k, v := range s.data.Items {
 		items[k] = v
 	}
+	failedOutbox := make(map[string]int64, len(s.data.FailedOutboxIDs))
+	for k, v := range s.data.FailedOutboxIDs {
+		failedOutbox[k] = v
+	}
 	return Data{
-		Version:        s.data.Version,
-		LastPollAt:     s.data.LastPollAt,
-		LastPollByKind: byKind,
-		Folders:        folders,
-		Items:          items,
+		Version:         s.data.Version,
+		LastPollAt:      s.data.LastPollAt,
+		LastPollByKind:  byKind,
+		Folders:         folders,
+		Items:           items,
+		FailedOutboxIDs: failedOutbox,
 	}
 }
 
@@ -373,6 +441,7 @@ func (s *Store) Save() error {
 
 	s.mu.Lock()
 	s.pruneOldClosedLocked()
+	s.pruneFailedOutboxIDsLocked()
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
 

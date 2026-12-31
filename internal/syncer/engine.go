@@ -83,6 +83,8 @@ type StateStore interface {
 	Has(mailcomID string) bool
 	Set(mailcomID string, record state.Item)
 	ActiveItems() []state.ActiveItem
+	HasFailedOutboxID(outlookID string) bool
+	AddFailedOutboxID(outlookID string)
 	GetLastPollAt() int64
 	SetLastPollAt(timestamp int64)
 	GetLastPollAtForKind(kind string) int64
@@ -112,7 +114,6 @@ type Engine struct {
 	mailcomTrashFolderID   string
 	mailcomArchiveFolderID string
 	monitoredSources       []monitoredSource
-	failedOutboxIDs        map[string]struct{}
 }
 
 func NewEngine(cfg *config.Config, mc MailcomAPI, gc GraphAPI, store StateStore, logger *slog.Logger) *Engine {
@@ -120,13 +121,12 @@ func NewEngine(cfg *config.Config, mc MailcomAPI, gc GraphAPI, store StateStore,
 		logger = config.NewJSONLogger(cfg.Version)
 	}
 	return &Engine{
-		cfg:             cfg,
-		mailcom:         mc,
-		graph:           gc,
-		store:           store,
-		logger:          logger,
-		now:             time.Now,
-		failedOutboxIDs: make(map[string]struct{}),
+		cfg:     cfg,
+		mailcom: mc,
+		graph:   gc,
+		store:   store,
+		logger:  logger,
+		now:     time.Now,
 	}
 }
 
@@ -284,12 +284,18 @@ func (e *Engine) SaveState() error {
 
 // RunCycle 单轮同步顺序：Outbox 代发 -> Outlook 回写 mail.com -> mail.com 拉取至 Outlook。
 func (e *Engine) RunCycle(ctx context.Context) error {
+	dirty := false
+
 	// 0. 显式 Outbox 代发队列（由用户从 mailcom/Drafts 移入 mailcom/Outbox 触发）
-	if err := e.processOutbox(ctx); err != nil {
+	outboxDirty, err := e.processOutbox(ctx)
+	dirty = dirty || outboxDirty
+	if err != nil {
+		if dirty {
+			_ = e.store.Save()
+		}
 		return err
 	}
 
-	dirty := false
 	outlookChangedIDs := make(map[string]struct{})
 
 	// 1. Outlook -> mail.com（删除重定向/彻底删除、归档、Spam、恢复、已读、ID 轮换自愈）
@@ -318,23 +324,24 @@ func (e *Engine) RunCycle(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) processOutbox(ctx context.Context) error {
+func (e *Engine) processOutbox(ctx context.Context) (bool, error) {
 	if e.folders.OutboxChildID == "" {
-		return nil
+		return false, nil
 	}
 	messages, err := e.graph.ListOutboxMessages(ctx, e.folders.OutboxChildID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(messages) == 0 {
-		return nil
+		return false, nil
 	}
 
+	dirty := false
 	for _, msg := range messages {
 		if msg.ID == "" {
 			continue
 		}
-		if _, skipped := e.failedOutboxIDs[msg.ID]; skipped {
+		if e.store.HasFailedOutboxID(msg.ID) {
 			continue
 		}
 
@@ -345,6 +352,7 @@ func (e *Engine) processOutbox(ctx context.Context) error {
 		if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 {
 			e.logger.Warn("outbox-skipped-no-recipient", "outlookIdPrefix", safePrefix(msg.ID, 8))
 			e.bounceOutboxToDrafts(ctx, msg.ID)
+			dirty = true
 			continue
 		}
 
@@ -363,12 +371,13 @@ func (e *Engine) processOutbox(ctx context.Context) error {
 					"status", errorStatus(err),
 				)
 			}
-			// 无论 Send 失败还是发后删草稿失败，均退回 Drafts 并加入跳过集防止重复发送
+			// 无论 Send 失败还是发后删草稿失败，均退回 Drafts 并持久化跳过集防止重启后重复发送
 			e.bounceOutboxToDrafts(ctx, msg.ID)
+			dirty = true
 			continue
 		}
 	}
-	return nil
+	return dirty, nil
 }
 
 func (e *Engine) relayOutboxMessage(ctx context.Context, msg graph.OutboxMessage, to, cc, bcc []string) error {
@@ -443,11 +452,11 @@ func (e *Engine) bounceOutboxToDrafts(ctx context.Context, msgID string) {
 	if e.folders.DraftsChildID != "" {
 		moved, err := e.graph.MoveMessage(ctx, msgID, e.folders.DraftsChildID)
 		if err == nil && moved != nil && moved.ID != "" {
-			e.failedOutboxIDs[moved.ID] = struct{}{}
+			e.store.AddFailedOutboxID(moved.ID)
 			return
 		}
 	}
-	e.failedOutboxIDs[msgID] = struct{}{}
+	e.store.AddFailedOutboxID(msgID)
 }
 
 func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[string]struct{}) (bool, error) {
@@ -819,7 +828,10 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 			msgRead := msg.Attribute.Read
 
 			if existing, exists := e.store.Get(mailcomID); exists {
-				if existing.Status == "active" && existing.OutlookID != "" {
+				// mail.com MoveToTrash 会将服务端 read 置为 false，忽略 trash 方向的反向已读回写，
+				// 避免将 Outlook Mailcom/Trash 内已读邮件标回未读。
+				if existing.Status == "active" && existing.OutlookID != "" &&
+					source.kind != "trash" && existing.SourceKind != "trash" {
 					if _, changed := outlookChangedIDs[mailcomID]; !changed && msgRead != existing.IsRead {
 						if err := e.graph.SetRead(ctx, existing.OutlookID, msgRead); err != nil {
 							return dirty, err
@@ -1072,6 +1084,21 @@ func errorStatus(err error) int {
 		return gAuth.Status
 	}
 	return 0
+}
+
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var gAPI *graph.APIError
+	if errors.As(err, &gAPI) {
+		return gAPI.Code
+	}
+	var gAuth *graph.OAuthError
+	if errors.As(err, &gAuth) {
+		return gAuth.Code
+	}
+	return ""
 }
 
 func errorType(err error) string {

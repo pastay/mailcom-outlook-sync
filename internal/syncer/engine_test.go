@@ -199,8 +199,10 @@ func (g *fakeGraph) ScanTaggedMessagesByFolders(context.Context, []string, int) 
 
 func newTestDeps(t *testing.T) (*Engine, *fakeMailcom, *fakeGraph, *state.Store, *config.Config) {
 	t.Helper()
+	statePath := filepath.Join(t.TempDir(), "state.json")
 	cfg := &config.Config{
 		Version:                  "0.5.0",
+		StatePath:                statePath,
 		MailcomEmail:             "me@mail.com",
 		OutlookFolderName:        "mailcom",
 		MailcomArchiveFolderName: "Archive",
@@ -238,7 +240,7 @@ func newTestDeps(t *testing.T) (*Engine, *fakeMailcom, *fakeGraph, *state.Store,
 		scanMap:     make(map[string]graph.MessageState),
 		attachments: make(map[string][]graph.MessageAttachment),
 	}
-	store := state.NewStore(filepath.Join(t.TempDir(), "state.json"))
+	store := state.NewStore(statePath)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	eng := NewEngine(cfg, mc, gc, store, logger)
 	return eng, mc, gc, store, cfg
@@ -517,8 +519,40 @@ func TestSyncMailcomReadFlagBackToOutlookRespectsOutlookPrecedence(t *testing.T)
 	}
 }
 
+func TestSyncFromMailcomSkipsReverseReadSyncForTrash(t *testing.T) {
+	eng, mc, gc, store, _ := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 已读邮件在 Trash 内；mail.com MoveToTrash 后服务端返回 read=false，不应反向将 Outlook 标回未读
+	store.Set("m-trash-read", state.Item{
+		OutlookID:      "o-trash-1",
+		Status:         "active",
+		SourceKind:     "trash",
+		SourceFolderID: "TRASH",
+		IsRead:         true,
+	})
+	gc.scanMap = map[string]graph.MessageState{
+		"m-trash-read": {Status: 200, OutlookID: "o-trash-1", ParentFolderID: "f-mailcom-trash", IsRead: true},
+	}
+	mc.byFolder["TRASH"] = []mailcom.MailMessage{
+		{Attribute: mailcom.MailAttribute{MailIdentifier: "m-trash-read", Read: false}},
+	}
+
+	if err := eng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if len(gc.readPatches) != 0 {
+		t.Fatalf("expected no reverse SetRead for trash items, got %+v", gc.readPatches)
+	}
+	if got, _ := store.Get("m-trash-read"); !got.IsRead {
+		t.Fatalf("expected trash item IsRead to remain true, got %+v", got)
+	}
+}
+
 func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
-	eng, mc, gc, _, _ := newTestDeps(t)
+	eng, mc, gc, store, cfg := newTestDeps(t)
 	if err := eng.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +602,7 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 		t.Fatalf("expected empty draft bounced to Drafts, got %v", gc.moved)
 	}
 
-	// Send 失败时应退回 Drafts 且加入 failedOutboxIDs，下一轮不再重试
+	// Send 失败时应退回 Drafts 并持久化至 state.json，重启后仍跳过不再重试
 	mc.sendErr = errors.New("smtp relay down")
 	gc.outbox = []graph.OutboxMessage{
 		{
@@ -579,23 +613,30 @@ func TestProcessOutboxRelayEscapeAndBounce(t *testing.T) {
 	if err := eng.RunCycle(context.Background()); err != nil {
 		t.Fatalf("Cycle 2: %v", err)
 	}
-	if _, skipped := eng.failedOutboxIDs["outbox-fail-moved"]; !skipped {
-		t.Fatalf("expected moved failed draft in skip set, got %+v", eng.failedOutboxIDs)
+	if !store.HasFailedOutboxID("outbox-fail-moved") {
+		t.Fatalf("expected moved failed draft in persisted skip set")
+	}
+
+	// 模拟进程重启：重新加载 state.json 并构造新 Engine
+	reloadedStore := state.NewStore(cfg.StatePath)
+	restartedEng := NewEngine(cfg, mc, gc, reloadedStore, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err := restartedEng.Init(context.Background()); err != nil {
+		t.Fatalf("restarted Init: %v", err)
 	}
 	gc.outbox = []graph.OutboxMessage{
 		{ID: "outbox-fail-moved", ToRecipients: []graph.Recipient{{EmailAddress: graph.EmailAddress{Address: "x@example.com"}}}},
 	}
 	prevMoves := len(gc.moved)
-	if err := eng.RunCycle(context.Background()); err != nil {
-		t.Fatalf("Cycle 3: %v", err)
+	if err := restartedEng.RunCycle(context.Background()); err != nil {
+		t.Fatalf("Cycle 3 after restart: %v", err)
 	}
 	if len(gc.moved) != prevMoves {
-		t.Fatalf("skipped outbox draft must not be re-processed")
+		t.Fatalf("persisted failed outbox draft must not be re-processed after restart")
 	}
 }
 
 func TestOutboxSentButDeleteFailedLogsDistinctEventAndBounces(t *testing.T) {
-	eng, mc, gc, _, _ := newTestDeps(t)
+	eng, mc, gc, store, _ := newTestDeps(t)
 	if err := eng.Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -619,8 +660,8 @@ func TestOutboxSentButDeleteFailedLogsDistinctEventAndBounces(t *testing.T) {
 	if !reflect.DeepEqual(gc.moved, [][2]string{{"ob-del-fail", "f-mailcom-drafts"}}) {
 		t.Fatalf("expected bounced to Drafts, got %v", gc.moved)
 	}
-	if _, skipped := eng.failedOutboxIDs["ob-del-fail-moved"]; !skipped {
-		t.Fatalf("expected bounced draft in failedOutboxIDs, got %+v", eng.failedOutboxIDs)
+	if !store.HasFailedOutboxID("ob-del-fail-moved") {
+		t.Fatalf("expected bounced draft persisted in failedOutboxIds")
 	}
 	if !strings.Contains(logBuf.String(), `"msg":"outbox-sent-delete-failed"`) {
 		t.Fatalf("expected outbox-sent-delete-failed log, got: %s", logBuf.String())
@@ -846,5 +887,56 @@ func TestRunnerAlertsRecoveryFolderRefreshAndGracefulShutdown(t *testing.T) {
 	}
 	if !reflect.DeepEqual(waits, wantWaits) {
 		t.Fatalf("unexpected backoff waits: got %v want %v", waits, wantWaits)
+	}
+}
+
+func TestRunnerSyncCycleFailedLogsGraphErrorCode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := &config.Config{
+		Version:      "0.6.0",
+		SyncInterval: 15 * time.Second,
+	}
+	fr := &fakeRunner{
+		errs: []error{
+			&graph.APIError{
+				Status: http.StatusTooManyRequests,
+				Method: http.MethodPost,
+				Path:   "/$batch",
+				Code:   "ApplicationThrottled",
+			},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	sleepFn := func(context.Context, time.Duration) error {
+		cancel()
+		return context.Canceled
+	}
+
+	if err := runLoop(ctx, cfg, logger, fr, nil, time.Now, sleepFn, func() time.Duration { return 0 }); err != nil {
+		t.Fatalf("runLoop: %v", err)
+	}
+
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid log json %q: %v", line, err)
+		}
+		if rec["msg"] == "sync-cycle-failed" {
+			found = true
+			if rec["status"].(float64) != http.StatusTooManyRequests || rec["code"] != "ApplicationThrottled" {
+				t.Fatalf("expected status=429 and code=ApplicationThrottled, got %+v", rec)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected sync-cycle-failed log, got: %s", logBuf.String())
 	}
 }
