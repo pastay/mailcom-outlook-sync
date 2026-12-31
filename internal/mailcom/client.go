@@ -33,6 +33,8 @@ var (
 // 错误类型体系
 type MailComError struct {
 	Message string
+	Status  int
+	Reason  string
 }
 
 func (e *MailComError) Error() string { return e.Message }
@@ -251,7 +253,10 @@ type BatchUpdateResult map[string]BatchUpdateItem
 
 func AssertBatchSuccess(result BatchUpdateResult, mailID string) error {
 	if len(result) != 1 {
-		return &MailComError{Message: "mail.com action response did not match target message"}
+		return &MailComError{
+			Message: fmt.Sprintf("mail.com action response did not match target message (entries=%d)", len(result)),
+			Reason:  fmt.Sprintf("entry-count-mismatch:%d", len(result)),
+		}
 	}
 	normTarget, err := NormalizeMailID(mailID)
 	if err != nil {
@@ -260,10 +265,18 @@ func AssertBatchSuccess(result BatchUpdateResult, mailID string) error {
 	for k, item := range result {
 		normKey, err := NormalizeMailID(k)
 		if err != nil || normKey != normTarget {
-			return &MailComError{Message: "mail.com action response did not match target message"}
+			return &MailComError{
+				Message: fmt.Sprintf("mail.com action response did not match target message (status %d)", item.Status),
+				Status:  item.Status,
+				Reason:  fmt.Sprintf("key-mismatch:err=%t:status=%d", err != nil, item.Status),
+			}
 		}
 		if item.Status < 200 || item.Status >= 300 {
-			return &MailComError{Message: fmt.Sprintf("mail.com action rejected (status %d)", item.Status)}
+			return &MailComError{
+				Message: fmt.Sprintf("mail.com action rejected (status %d)", item.Status),
+				Status:  item.Status,
+				Reason:  fmt.Sprintf("item-rejected:status=%d", item.Status),
+			}
 		}
 	}
 	return nil

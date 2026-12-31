@@ -629,7 +629,7 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 			if err != nil {
 				return dirty, err
 			}
-			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+			if err := e.assertMailcomBatch(res, mailcomID, "archive", currentKind); err != nil {
 				return dirty, err
 			}
 			nextOutlookID := currentOutlookID
@@ -663,7 +663,7 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 			if err != nil {
 				return dirty, err
 			}
-			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+			if err := e.assertMailcomBatch(res, mailcomID, "mark-spam", currentKind); err != nil {
 				return dirty, err
 			}
 			rec := item.Item
@@ -685,17 +685,19 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 				res mailcom.BatchUpdateResult
 				err error
 			)
+			action := "mark-not-spam"
 			eventName := "synced-not-spam-to-inbox"
 			if currentKind == "spam" {
 				res, err = e.mailcom.MarkNotSpam(ctx, mailcomID)
 			} else {
 				res, err = e.mailcom.MoveToFolder(ctx, mailcomID, e.mailcomInboxFolderID)
+				action = "restore-from-trash"
 				eventName = "synced-restore-from-trash"
 			}
 			if err != nil {
 				return dirty, err
 			}
-			if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+			if err := e.assertMailcomBatch(res, mailcomID, action, currentKind); err != nil {
 				return dirty, err
 			}
 			rec := item.Item
@@ -718,15 +720,17 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 					res mailcom.BatchUpdateResult
 					err error
 				)
+				action := "mark-unread"
 				if remote.IsRead {
 					res, err = e.mailcom.MarkRead(ctx, mailcomID)
+					action = "mark-read"
 				} else {
 					res, err = e.mailcom.MarkUnread(ctx, mailcomID)
 				}
 				if err != nil {
 					return dirty, err
 				}
-				if err := mailcom.AssertBatchSuccess(res, mailcomID); err != nil {
+				if err := e.assertMailcomBatch(res, mailcomID, action, currentKind); err != nil {
 					return dirty, err
 				}
 				e.logger.Info("synced-read-to-mailcom",
@@ -998,9 +1002,35 @@ func clampNonNegative(v int64) int64 {
 	return v
 }
 
+func (e *Engine) assertMailcomBatch(res mailcom.BatchUpdateResult, mailcomID, action, sourceKind string) error {
+	err := mailcom.AssertBatchSuccess(res, mailcomID)
+	if err == nil {
+		return nil
+	}
+	var mcErr *mailcom.MailComError
+	reason := ""
+	if errors.As(err, &mcErr) {
+		reason = mcErr.Reason
+	}
+	e.logger.Error("mailcom-action-failed",
+		"action", action,
+		"sourceKind", sourceKind,
+		"mailcomIdPrefix", safePrefix(mailcomID, 8),
+		"errorType", errorType(err),
+		"status", errorStatus(err),
+		"reason", reason,
+		"resultCount", len(res),
+	)
+	return err
+}
+
 func errorStatus(err error) int {
 	if err == nil {
 		return 0
+	}
+	var mcErr *mailcom.MailComError
+	if errors.As(err, &mcErr) {
+		return mcErr.Status
 	}
 	var mcAPI *mailcom.APIError
 	if errors.As(err, &mcAPI) {

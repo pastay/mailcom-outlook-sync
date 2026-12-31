@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -113,11 +114,16 @@ func runLoop(
 		} else {
 			consecutiveFailures++
 			status := errorStatus(cycleErr)
-			logger.Error("sync-cycle-failed",
+			attrs := []any{
 				"consecutiveFailures", consecutiveFailures,
 				"errorType", errorType(cycleErr),
 				"status", status,
-			)
+			}
+			var mcErr *mailcom.MailComError
+			if errors.As(cycleErr, &mcErr) && mcErr.Reason != "" {
+				attrs = append(attrs, "reason", mcErr.Reason)
+			}
+			logger.Error("sync-cycle-failed", attrs...)
 			if (consecutiveFailures >= 3 || status == http.StatusUnauthorized || status == http.StatusForbidden) && !alerted {
 				statusText := "none"
 				if status > 0 {
