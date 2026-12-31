@@ -1,6 +1,6 @@
-# mailcom-outlook-sync (`v0.5.0`)
+# mailcom-outlook-sync
 
-Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver near-real-time **mail.com** email notifications and inbox actions for free accounts.
+Receive and manage free **mail.com** email through a personal **Outlook** mailbox (Microsoft Graph API).
 
 [English](#english) | [中文说明](#中文说明)
 
@@ -10,33 +10,32 @@ Use a personal **Outlook** mailbox (Microsoft Graph API) as a relay to deliver n
 
 ### Background & Purpose
 
-`mail.com` recently restricted **IMAP, POP3, SMTP, and automatic forwarding** to paid Premium accounts only (see the community discussion on [Reddit — r/degoogle](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)).
+`mail.com` limits **IMAP, POP3, SMTP, and automatic forwarding** to paid accounts (see [r/degoogle discussion](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)).
 
-This project is **not** intended to be a full general-purpose bidirectional mail sync client. Its goal is much simpler: **use a free personal Outlook mailbox as a push relay for `mail.com`**, so incoming mail (including aliases) arrives promptly in Outlook while everyday actions (delete, archive, spam/not-spam, read state) are cleanly reflected back to `mail.com`.
+This project uses a personal **Outlook** mailbox as a relay so free `mail.com` mail (including aliases) arrives promptly in Outlook, and everyday actions—read/unread, archive, spam, delete, restore, and sending—stay synced back to `mail.com`.
 
-### Features
+### Folder Layout
 
-- **Parallel folder layout under Outlook `mailcom/`**:
-  - `mailcom/Inbox` ← `mail.com` `INBOX` (preserves original sender, alias recipients, HTML body, and attachments up to 3 MB)
-  - `mailcom/Sent` ← `mail.com` `SENT` (sent message copies from `mail.com`)
-  - `mailcom/Drafts` & `mailcom/Outbox` (optional **zero-extra-permission** sending: write drafts safely in `mailcom/Drafts`; move a draft into `mailcom/Outbox` only when ready to send via `mail.com` API; failed or recipient-less items move back to `Drafts`)
-  - `mailcom/Spam` ↔ `mail.com` `SPAM` (moving between `mailcom/Inbox` and `mailcom/Spam` triggers `markSpam` / `markNotSpam`)
-  - `mailcom/Archive` ↔ `mail.com` `Archive` (**archived mail never stays in Outlook's built-in `Archive`**; clicking Outlook's Archive button automatically moves the message into `mailcom/Archive` and archives it on `mail.com`)
-  - `mailcom/Trash` ↔ `mail.com` `TRASH` (**deleted mail never stays in Outlook's built-in `Deleted Items`**; deleting from any `mailcom/*` folder redirects the message into `mailcom/Trash` and moves it to `mail.com` Trash; deleting it **again** from `mailcom/Trash` permanently deletes it from **both** Outlook and `mail.com`)
-- **Read state**: Reflects read/unread changes between Outlook and `mail.com` across `Inbox`, `Sent`, `Spam`, `Archive`, and `Trash`.
-- **Network & security hardening**: Zero inbound ports, IPv4-only DNS (`AF_INET`, zero `AAAA` queries) with 5-minute in-memory cache, `read_only: true`, `cap_drop: ALL`, `no-new-privileges: true`, non-root `USER node` (`1000:1000`), and multi-stage Alpine runtime image without `npm`/`yarn`/`corepack`.
+Under a root Outlook folder (default `mailcom/`):
 
-### 1. Create a Microsoft Entra ID Public Client App
+- `Inbox` — incoming `mail.com` mail (preserves sender, alias recipients, HTML body, and attachments up to 3 MB)
+- `Sent` — sent copies from `mail.com`
+- `Drafts` & `Outbox` — compose in `Drafts`; move a draft into `Outbox` to send via `mail.com`
+- `Spam` — move between `Inbox` and `Spam` to mark or unmark spam
+- `Archive` — archiving in Outlook moves the message into `mailcom/Archive` and archives it on `mail.com`
+- `Trash` — deleting in Outlook moves the message into `mailcom/Trash` and `mail.com` Trash; deleting it again from `mailcom/Trash` permanently deletes it from both sides; moving it back to `Inbox` restores it
+
+### Quick Start
+
+#### 1. Register a Microsoft Entra ID Public Client App
 
 1. Open [Microsoft Entra App Registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) → **New registration**.
-2. Name: `mailcom-outlook-sync`.
-3. Supported account types: **Personal Microsoft accounts only**.
-4. Redirect URI: leave empty → **Register**.
-5. **Authentication** → Advanced settings → **Allow public client flows = Yes** → **Save**.
-6. **API permissions** → Add a permission → **Microsoft Graph → Delegated permissions**: `Mail.ReadWrite`, `offline_access`, `User.Read`.
-7. Copy the **Application (client) ID** (not a secret).
+2. Choose **Personal Microsoft accounts only** and leave Redirect URI empty.
+3. Under **Authentication**, enable **Allow public client flows**.
+4. Under **API permissions** → **Microsoft Graph → Delegated permissions**, add `Mail.ReadWrite`, `offline_access`, and `User.Read`.
+5. Copy the **Application (client) ID** (no client secret is needed).
 
-### 2. Prepare Local Data and `.env`
+#### 2. Prepare `data/` and `.env`
 
 ```bash
 mkdir -p data && chmod 700 data
@@ -44,127 +43,159 @@ cp .env.example .env && chmod 600 .env
 # Edit .env and set MAILCOM_EMAIL and OUTLOOK_CLIENT_ID
 ```
 
-> The container runs as UID/GID `1000:1000`. If your host directory uses a different owner, `chown` `./data` or override `user:` in `compose.yaml`.  
-> In addition to `env_file: .env`, the app also auto-loads `/data/.env` on startup if mounted (via Node.js 22 native `process.loadEnvFile`, without overriding explicit environment variables).
+The container runs as UID/GID `1000:1000`. If `./data` is owned by another user, adjust ownership or override `user:` in `compose.yaml`.
 
-### 3. One-Time OAuth Authorization
+#### 3. Authorize Both Accounts (One-Time)
 
-Passwords are never stored; only refreshable OAuth sessions are written under `./data` (`0700`/`0600`).
+Passwords are never stored; only refreshable OAuth sessions are saved in `./data`.
 
 ```bash
-# 1) mail.com (recommended: browser PKCE flow, works with password managers and 2FA)
+# 1) mail.com (recommended: browser flow, supports password managers and 2FA)
 docker run --rm -it --env-file .env -v ./data:/data \
-  ghcr.io/pastay/mailcom-outlook-sync:latest node bin/setup-mailcom-browser.mjs
+  ghcr.io/pastay/mailcom-outlook-sync:latest setup mailcom browser
 
-# (Alternative password + TOTP CLI flow)
+# Optional alternative: CLI password + 6-digit TOTP
 # docker run --rm -it --env-file .env -v ./data:/data \
-#   ghcr.io/pastay/mailcom-outlook-sync:latest node bin/setup-mailcom.mjs
+#   ghcr.io/pastay/mailcom-outlook-sync:latest setup mailcom cli
 
-# 2) Outlook (Device Code Flow; Incognito window recommended at https://login.microsoft.com/device)
+# 2) Outlook (Device Code Flow; Incognito window recommended)
 docker run --rm -it --env-file .env -v ./data:/data \
-  ghcr.io/pastay/mailcom-outlook-sync:latest node bin/setup-outlook.mjs
+  ghcr.io/pastay/mailcom-outlook-sync:latest setup outlook
 ```
 
-### 4. Start the Service
+#### 4. Start the Service
 
 ```bash
 docker compose up -d
 docker compose logs -f --tail 30
 ```
 
-Logs emit structured JSON events only (including `version`) and never print message bodies, subjects, passwords, or tokens.
+### Sending Mail
 
-### Sending Mail (`mailcom/Drafts` → `mailcom/Outbox`)
+1. Create and save a message in `mailcom/Drafts` (messages stay unsent there).
+2. Move it to `mailcom/Outbox` to send via your primary `MAILCOM_EMAIL` address (attachments up to 25 MB total).
+3. Sent drafts are cleared from `Outbox` and appear in `mailcom/Sent` after sync. Failed or recipient-less drafts are returned to `Drafts`.
 
-No extra Outlook `Mail.Send` permission is required — sending uses your existing `Mail.ReadWrite` grant plus the `mail.com` mobile API:
+### Configuration
 
-1. **Compose safely in `mailcom/Drafts`**: Create or edit your draft (recipients in `To`/`Cc`/`Bcc`, subject, HTML/plain body, and file attachments) and save it in `mailcom/Drafts`. Nothing is sent while it stays there.
-2. **Trigger send via `mailcom/Outbox`**: When you are ready to send, move the draft from `mailcom/Drafts` into **`mailcom/Outbox`**.
-3. **Automatic relay (within `SYNC_INTERVAL_SEC`)**:
-   - **On success**: The temporary item in `mailcom/Outbox` is deleted, and `mail.com`'s official sent copy appears in **`mailcom/Sent`** on the next sync.
-   - **On error / missing recipients**: The draft is automatically moved back to **`mailcom/Drafts`** and recorded in an in-memory skip list so it will not retry-spam `mail.com`. Check container logs (`outbox-send-failed` / `outbox-skipped-no-recipient`) before moving it back to `Outbox`.
-   - **Sender address**: Messages are sent using your primary `MAILCOM_EMAIL` address.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MAILCOM_EMAIL` | *(required)* | Primary `mail.com` login email (aliases are synced automatically) |
+| `OUTLOOK_CLIENT_ID` | *(required)* | Entra ID public client Application (client) ID |
+| `OUTLOOK_FOLDER_NAME` | `mailcom` | Root Outlook folder name |
+| `MAILCOM_ARCHIVE_FOLDER_NAME` | `Archive` | Archive folder name on `mail.com` |
+| `SYNC_INTERVAL_SEC` | `15` (min `10`) | Polling interval in seconds |
+| `LOOKBACK_SEC` | `120` (min `30`) | Overlap window in seconds to prevent missed mail |
+| `INITIAL_LOOKBACK_HOURS` | `24` | First-run sync window in hours (`0` = no limit) |
+| `SENT_LOOKBACK_DAYS` | *(unset)* | Optional override for `Sent` in days (`0` = no limit) |
+| `ARCHIVE_LOOKBACK_DAYS` | *(unset)* | Optional override for `Archive` in days |
+| `SPAM_LOOKBACK_DAYS` | *(unset)* | Optional override for `Spam` in days |
+| `TRASH_LOOKBACK_DAYS` | *(unset)* | Optional override for `Trash` in days |
+| `INCLUDE_CUSTOM_FOLDERS` | `0` | Set `1` to also monitor custom `mail.com` folders |
+| `TRASH_ON_OUTLOOK_HARD_DELETE` | `1` | Set `0` to ignore permanent deletions made directly in Outlook |
+| `ALERT_WEBHOOK_URL` | *(empty)* | Optional `http(s)://` webhook (POST JSON) for failure/recovery alerts |
+| `DATA_DIR` | `/data` | Data directory inside the container (also reads `<DATA_DIR>/.env` if present) |
 
 ### Notes
 
-- To build locally instead of pulling from GHCR, replace `image:` with `build: .` in `compose.yaml` and run `docker compose up -d --build`.
-- Mobile Outlook apps may require enabling notifications for custom subfolders (`mailcom/Inbox`).
-- Unofficial project: `mail.com` mobile API and login pages can change over time; if re-authentication is needed, re-run step 3 and restart the container.
+- Mobile Outlook apps may require enabling notifications separately for `mailcom/Inbox`.
+- Logs contain structured status events only—never message subjects, bodies, addresses, passwords, or tokens.
+- If `mail.com` invalidates a session, re-run the authorization command in step 3 and restart the container.
+- Unofficial project; `mail.com` login flows or APIs may change without notice.
 
 ### Acknowledgements
 
-- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge) — reference for the `mail.com` Android OAuth login flow, strict `*.mail.com` HTTPS validation, and the `HEAD UserData` compatibility workaround.
-- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk) — the underlying `mail.com` mobile API SDK used by this project.
+- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge)
+- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk)
+
+### License
+
+MIT — see [LICENSE](LICENSE).
 
 ---
 
 ## 中文说明
 
-### 项目背景与定位
+### 项目背景与用途
 
-`mail.com` 已收回免费用户的 **IMAP / POP3 / SMTP** 使用权限，且不开放自动转发（相关社区讨论见 [Reddit — r/degoogle](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)）。
+`mail.com` 将 **IMAP、POP3、SMTP 和自动转发**限制为付费功能（相关讨论见 [r/degoogle](https://www.reddit.com/r/degoogle/comments/1yo4drr/mailcom_imap_access_is_for_premium_accounts_only/)）。
 
-本项目**并非**通用的“双向邮件同步”客户端，核心目的是：**借助个人 Outlook 邮箱（Microsoft Graph API）作为中继，为免费 `mail.com` 账号实现准实时邮件推送与集中收阅**，并顺带将日常操作（删除、归档、垃圾邮件标记、已读状态）回写到 `mail.com`。
+本项目借助个人 **Outlook** 邮箱（Microsoft Graph API）作为中继，让免费 `mail.com` 账号（含别名地址）可以在 Outlook 中及时接收邮件，并将已读/未读、归档、垃圾邮件、删除/还原和发件等操作同步回 `mail.com`。
 
-### 功能特性
+### 文件夹结构
 
-- **Outlook `mailcom/` 下并列子文件夹结构**：
-  - `mailcom/Inbox` ← `mail.com` `INBOX`（保留原始发件人、Alias 收件人、HTML 正文与 ≤3 MB 附件）
-  - `mailcom/Sent` ← `mail.com` `SENT`（同步 `mail.com` 已发送邮件副本）
-  - `mailcom/Drafts` 与 `mailcom/Outbox`（**无需额外 `Mail.Send` 权限**的安全代发：在 `Drafts` 安心写草稿不会误发；确认发送时将其移入 `Outbox`，容器即通过 `mail.com` API 代发并清空 `Outbox`；无收件人或发送失败会自动退回 `Drafts`）
-  - `mailcom/Spam` ↔ `mail.com` `SPAM`（在 `Inbox` 与 `Spam` 间拖动自动回写 `markSpam` / `markNotSpam`）
-  - `mailcom/Archive` ↔ `mail.com` `Archive`（**归档邮件不会留在 Outlook 内置 `Archive`**；即使点击 Outlook 归档按钮，也会自动迁入 `mailcom/Archive` 并同步归档到 `mail.com`）
-  - `mailcom/Trash` ↔ `mail.com` `TRASH`（**删除邮件不会留在 Outlook 内置「已删除邮件」**；首次删除自动迁入 `mailcom/Trash` 并移入 `mail.com` 回收站；从 `mailcom/Trash` 再次删除或 Shift+Delete，则同步从 Outlook 与 `mail.com` 彻底删除；拖回 `Inbox` 可还原）
-- **已读回写**：`Inbox`、`Sent`、`Spam`、`Archive`、`Trash` 均支持已读/未读状态同步。
-- **网络与安全加固**：零入站端口、纯 IPv4 DNS（`AF_INET`，零 `AAAA` 查询）+ 5 分钟内存缓存、`read_only: true`、`cap_drop: ALL`、`no-new-privileges: true`、非 root `USER node`（`1000:1000`），多阶段 Alpine 运行镜像剔除了 `npm`/`yarn`/`corepack`。
+启动后会在 Outlook 下创建顶层目录（默认 `mailcom/`）：
 
-### 快速部署
+- `Inbox`：接收 `mail.com` 收件箱邮件（保留原发件人、别名收件人、HTML 正文和 ≤3 MB 附件）
+- `Sent`：同步 `mail.com` 已发送邮件
+- `Drafts` 与 `Outbox`：在 `Drafts` 安心写草稿，移入 `Outbox` 后通过 `mail.com` 发送
+- `Spam`：在 `Inbox` 与 `Spam` 间移动即可标记/取消垃圾邮件
+- `Archive`：在 Outlook 归档后自动迁入 `mailcom/Archive`，并同步归档到 `mail.com`
+- `Trash`：首次删除自动迁入 `mailcom/Trash` 并移至 `mail.com` 回收站；在 `mailcom/Trash` 再次删除会双端彻底删除；拖回 `Inbox` 可还原
 
-1. **创建 Microsoft Entra ID 公开客户端应用**（仅个人 Microsoft 帐户，开启「允许公共客户端流」，授权 `Mail.ReadWrite`、`offline_access`、`User.Read`，无需 Client Secret，复制 Client ID）。
-2. **准备目录与 `.env`**（详见 `.env.example` 内完整中英注释）：
-   ```bash
-   mkdir -p data && chmod 700 data
-   cp .env.example .env && chmod 600 .env
-   # 编辑 .env 填入 MAILCOM_EMAIL 与 OUTLOOK_CLIENT_ID
-   ```
-   > 除 `env_file: .env` 外，程序启动时也会自动检测并读取 `/data/.env`（基于 Node.js 22 原生 `process.loadEnvFile`，不覆盖已显式设置的环境变量）。
-3. **一次性双端 OAuth 授权**（主密码不落盘，仅保存可刷新的 OAuth 会话至 `./data`）：
-   ```bash
-   # mail.com（推荐浏览器 PKCE 方式，可用密码管理器并兼容 2FA/风控页）
-   docker run --rm -it --env-file .env -v ./data:/data \
-     ghcr.io/pastay/mailcom-outlook-sync:latest node bin/setup-mailcom-browser.mjs
+### 快速开始
 
-   # Outlook（建议无痕窗口打开 https://login.microsoft.com/device 输入短码）
-   docker run --rm -it --env-file .env -v ./data:/data \
-     ghcr.io/pastay/mailcom-outlook-sync:latest node bin/setup-outlook.mjs
-   ```
-4. **启动容器**：
-   ```bash
-   docker compose up -d
-   docker compose logs -f --tail 30
-   ```
+#### 1. 创建 Microsoft Entra ID 公开客户端应用
 
-### 使用 `Drafts → Outbox` 代发邮件
+1. 打开 [Microsoft Entra App Registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) → **新建注册**。
+2. 受支持的帐户类型选择**仅限个人 Microsoft 帐户**，重定向 URI 留空。
+3. 在**身份验证**中开启**允许公共客户端流**。
+4. 在**API 权限** → **Microsoft Graph → 委托的权限**中添加 `Mail.ReadWrite`、`offline_access`、`User.Read`。
+5. 复制**应用程序（客户端）ID**（无需 Client Secret）。
 
-无需额外给 Entra ID 应用添加 `Mail.Send` 权限（沿用现有 `Mail.ReadWrite` 授权，实际通过 `mail.com` 移动端 API 发出）：
+#### 2. 准备 `data/` 和 `.env`
 
-1. **在 `mailcom/Drafts` 安心写草稿**：填写收件人（`To` / `Cc` / `Bcc`）、主题、正文与附件并保存至 `mailcom/Drafts`。停留在此文件夹期间**绝不会自动发送**。
-2. **移入 `mailcom/Outbox` 触发发送**：确认无误后，将该草稿从 `mailcom/Drafts` **移动至 `mailcom/Outbox`**。
-3. **自动代发与结果处理**（下一轮轮询内完成，默认 ≤15 秒）：
-   - **发送成功**：自动清理 `mailcom/Outbox` 中的临时草稿；`mail.com` 生成的正式已发送副本随后自动出现在 **`mailcom/Sent`**。
-   - **无收件人 / 发送失败**：自动退回 **`mailcom/Drafts`** 并加入内存跳过列表，避免循环重试。查看日志中的 `outbox-send-failed` / `outbox-skipped-no-recipient`，修正后可再次移入 `Outbox` 重试。
-   - **发件人地址**：代发默认使用主邮箱地址 `MAILCOM_EMAIL`。
+```bash
+mkdir -p data && chmod 700 data
+cp .env.example .env && chmod 600 .env
+# 编辑 .env，填写 MAILCOM_EMAIL 与 OUTLOOK_CLIENT_ID
+```
+
+容器以 UID/GID `1000:1000` 运行；若宿主机目录属主不同，请调整目录权限或在 `compose.yaml` 中覆盖 `user:`。
+
+#### 3. 一次性双端授权
+
+密码不会落盘，仅将可刷新的 OAuth 会话保存到 `./data`。
+
+```bash
+# 1) mail.com（推荐浏览器方式，兼容密码管理器与 2FA）
+docker run --rm -it --env-file .env -v ./data:/data \
+  ghcr.io/pastay/mailcom-outlook-sync:latest setup mailcom browser
+
+# 可选方式：CLI 输入密码 + 6 位动态验证码
+# docker run --rm -it --env-file .env -v ./data:/data \
+#   ghcr.io/pastay/mailcom-outlook-sync:latest setup mailcom cli
+
+# 2) Outlook（设备码授权，建议使用无痕窗口）
+docker run --rm -it --env-file .env -v ./data:/data \
+  ghcr.io/pastay/mailcom-outlook-sync:latest setup outlook
+```
+
+#### 4. 启动服务
+
+```bash
+docker compose up -d
+docker compose logs -f --tail 30
+```
+
+### 发件方法
+
+1. 在 `mailcom/Drafts` 编写并保存草稿（停留在草稿箱不会自动发送）。
+2. 确认无误后将草稿移动到 `mailcom/Outbox`，程序会使用 `MAILCOM_EMAIL` 代发（附件总上限 25 MB）。
+3. 发送成功后自动清理 `Outbox`，稍后副本会出现在 `mailcom/Sent`；无收件人或发送失败会自动退回 `Drafts`。
 
 ### 使用提示
 
-- 若需本地构建镜像而非拉取 GHCR，将 `compose.yaml` 中的 `image:` 替换为 `build: .` 后执行 `docker compose up -d --build`。
-- 手机端 Outlook App 如需新邮件通知，请在 App 设置中单独开启自定义子文件夹（`mailcom/Inbox`）提醒。
-- 本项目为非官方实现；若 `mail.com` 登录页或接口变动导致会话失效，重跑第 3 步并重启容器即可。
+- 全部环境变量说明见 [`.env.example`](./.env.example) 与上方英文配置表；容器启动时也会自动读取 `<DATA_DIR>/.env`（不覆盖已显式设置的环境变量）。
+- 手机端 Outlook 如需新邮件提醒，请单独开启 `mailcom/Inbox` 子文件夹通知。
+- 日志仅输出结构化事件状态，不记录主题、正文、地址、密码或令牌。
+- 若 `mail.com` 会话失效，重新执行第 3 步授权并重启容器即可。
+- 本项目为非官方实现，`mail.com` 登录流程或接口可能随时调整。
 
-### 鸣谢与参考项目
+### 鸣谢
 
-- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge) — 借鉴其 `mail.com` Android OAuth 登录流程、严格的 `*.mail.com` HTTPS 域名白名单及 `HEAD UserData` 兼容层思路。
-- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk) — 本项目直接依赖的 `mail.com` 移动端 API SDK。
+- [`Delitants/mailcom-bridge`](https://github.com/Delitants/mailcom-bridge)
+- [`tanu360/maildotcom-sdk`](https://github.com/tanu360/maildotcom-sdk)
 
 ### 许可证
 

@@ -4,14 +4,20 @@ services:
     container_name: mailcom-outlook-sync
     restart: unless-stopped
     read_only: true
-    tmpfs:
-      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 192m
+    mem_limit: 128m
+    stop_grace_period: 15s
+    environment:
+      - GOMEMLIMIT=96MiB
     env_file:
       - .env
     volumes:
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

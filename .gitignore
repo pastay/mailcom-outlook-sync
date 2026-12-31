@@ -1,5 +1,10 @@
-node_modules/
 data/
 .env
 *.log
 .DS_Store
+mailcom-sync
+HANDOFF.md
+AGENT.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
