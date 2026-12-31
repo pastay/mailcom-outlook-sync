@@ -625,11 +625,9 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 		movedToBuiltinArchive := e.folders.ArchiveID != "" && remote.ParentFolderID == e.folders.ArchiveID
 		movedToMailcomArchive := e.folders.ArchiveChildID != "" && remote.ParentFolderID == e.folders.ArchiveChildID
 		if (movedToBuiltinArchive || movedToMailcomArchive) && currentKind != "archive" {
-			res, err := e.mailcom.MoveToFolder(ctx, mailcomID, e.mailcomArchiveFolderID)
-			if err != nil {
-				return dirty, err
-			}
-			if err := e.assertMailcomBatch(res, mailcomID, "archive", currentKind); err != nil {
+			if err := e.runMailcomBatchAction(ctx, mailcomID, "archive", currentKind, func(ctx context.Context, id string) (mailcom.BatchUpdateResult, error) {
+				return e.mailcom.MoveToFolder(ctx, id, e.mailcomArchiveFolderID)
+			}); err != nil {
 				return dirty, err
 			}
 			nextOutlookID := currentOutlookID
@@ -659,11 +657,7 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 
 		// 5. 标记为垃圾邮件（拖入 mailcom/Spam）
 		if e.folders.SpamID != "" && remote.ParentFolderID == e.folders.SpamID && currentKind != "spam" {
-			res, err := e.mailcom.MarkSpam(ctx, mailcomID)
-			if err != nil {
-				return dirty, err
-			}
-			if err := e.assertMailcomBatch(res, mailcomID, "mark-spam", currentKind); err != nil {
+			if err := e.runMailcomBatchAction(ctx, mailcomID, "mark-spam", currentKind, e.mailcom.MarkSpam); err != nil {
 				return dirty, err
 			}
 			rec := item.Item
@@ -681,23 +675,17 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 
 		// 6. 从 Spam 或 Trash 拖回 mailcom/Inbox（取消垃圾 / 还原）
 		if inboxFolderID != "" && remote.ParentFolderID == inboxFolderID && (currentKind == "spam" || currentKind == "trash") {
-			var (
-				res mailcom.BatchUpdateResult
-				err error
-			)
 			action := "mark-not-spam"
 			eventName := "synced-not-spam-to-inbox"
-			if currentKind == "spam" {
-				res, err = e.mailcom.MarkNotSpam(ctx, mailcomID)
-			} else {
-				res, err = e.mailcom.MoveToFolder(ctx, mailcomID, e.mailcomInboxFolderID)
+			fn := e.mailcom.MarkNotSpam
+			if currentKind != "spam" {
 				action = "restore-from-trash"
 				eventName = "synced-restore-from-trash"
+				fn = func(ctx context.Context, id string) (mailcom.BatchUpdateResult, error) {
+					return e.mailcom.MoveToFolder(ctx, id, e.mailcomInboxFolderID)
+				}
 			}
-			if err != nil {
-				return dirty, err
-			}
-			if err := e.assertMailcomBatch(res, mailcomID, action, currentKind); err != nil {
+			if err := e.runMailcomBatchAction(ctx, mailcomID, action, currentKind, fn); err != nil {
 				return dirty, err
 			}
 			rec := item.Item
@@ -716,21 +704,13 @@ func (e *Engine) syncFromOutlook(ctx context.Context, outlookChangedIDs map[stri
 		// 7. 已读/未读状态同步，或仅因 Outlook ID 轮换而自愈本地 outlookId
 		if remote.IsRead != item.IsRead || currentOutlookID != item.OutlookID {
 			if remote.IsRead != item.IsRead {
-				var (
-					res mailcom.BatchUpdateResult
-					err error
-				)
 				action := "mark-unread"
+				fn := e.mailcom.MarkUnread
 				if remote.IsRead {
-					res, err = e.mailcom.MarkRead(ctx, mailcomID)
 					action = "mark-read"
-				} else {
-					res, err = e.mailcom.MarkUnread(ctx, mailcomID)
+					fn = e.mailcom.MarkRead
 				}
-				if err != nil {
-					return dirty, err
-				}
-				if err := e.assertMailcomBatch(res, mailcomID, action, currentKind); err != nil {
+				if err := e.runMailcomBatchAction(ctx, mailcomID, action, currentKind, fn); err != nil {
 					return dirty, err
 				}
 				e.logger.Info("synced-read-to-mailcom",
@@ -1000,6 +980,47 @@ func clampNonNegative(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+// runMailcomBatchAction 校验 MailBatchUpdate 结果；若远端 mail.com 返回 404（邮件已在服务端删除），
+// 记录告警并放行，避免单封失联邮件永久阻塞后续整个同步循环。
+func (e *Engine) runMailcomBatchAction(
+	ctx context.Context,
+	mailcomID string,
+	action string,
+	sourceKind string,
+	fn func(context.Context, string) (mailcom.BatchUpdateResult, error),
+) error {
+	res, err := fn(ctx, mailcomID)
+	if err != nil {
+		if mailcom.IsHTTPStatus(err, http.StatusNotFound) {
+			e.logger.Warn("mailcom-action-already-missing",
+				"action", action,
+				"sourceKind", sourceKind,
+				"mailcomIdPrefix", safePrefix(mailcomID, 8),
+				"status", http.StatusNotFound,
+			)
+			return nil
+		}
+		e.logger.Error("mailcom-action-failed",
+			"action", action,
+			"sourceKind", sourceKind,
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+			"errorType", errorType(err),
+			"status", errorStatus(err),
+		)
+		return err
+	}
+	if mailcom.BatchItemNotFound(res, mailcomID) {
+		e.logger.Warn("mailcom-action-already-missing",
+			"action", action,
+			"sourceKind", sourceKind,
+			"mailcomIdPrefix", safePrefix(mailcomID, 8),
+			"status", http.StatusNotFound,
+		)
+		return nil
+	}
+	return e.assertMailcomBatch(res, mailcomID, action, sourceKind)
 }
 
 func (e *Engine) assertMailcomBatch(res mailcom.BatchUpdateResult, mailcomID, action, sourceKind string) error {

@@ -673,6 +673,42 @@ func TestSafeTrashAndPermanentDeleteTolerate404(t *testing.T) {
 	}
 }
 
+func TestRunMailcomBatchActionTolerates404AndPropagatesOthers(t *testing.T) {
+	eng, _, _, _, _ := newTestDeps(t)
+	ctx := context.Background()
+
+	// per-item 404 should be tolerated (e.g. archived in Outlook after deleted on mail.com)
+	if err := eng.runMailcomBatchAction(ctx, "17981980", "archive", "inbox", func(_ context.Context, id string) (mailcom.BatchUpdateResult, error) {
+		return mailcom.BatchUpdateResult{id: {Status: 404}}, nil
+	}); err != nil {
+		t.Fatalf("expected per-item 404 tolerated, got %v", err)
+	}
+
+	// HTTP 404 should be tolerated
+	if err := eng.runMailcomBatchAction(ctx, "17981981", "mark-read", "inbox", func(context.Context, string) (mailcom.BatchUpdateResult, error) {
+		return nil, &mailcom.APIError{Status: 404, Method: "POST", URL: "/MailBatchUpdate"}
+	}); err != nil {
+		t.Fatalf("expected HTTP 404 tolerated, got %v", err)
+	}
+
+	// per-item 500 must still fail with Status populated
+	err := eng.runMailcomBatchAction(ctx, "17981982", "mark-spam", "inbox", func(_ context.Context, id string) (mailcom.BatchUpdateResult, error) {
+		return mailcom.BatchUpdateResult{id: {Status: 500}}, nil
+	})
+	var mcErr *mailcom.MailComError
+	if !errors.As(err, &mcErr) || mcErr.Status != 500 || errorStatus(err) != 500 {
+		t.Fatalf("expected *mailcom.MailComError with Status=500, got %v", err)
+	}
+
+	// key mismatch must still fail loudly
+	err = eng.runMailcomBatchAction(ctx, "17981983", "archive", "inbox", func(context.Context, string) (mailcom.BatchUpdateResult, error) {
+		return mailcom.BatchUpdateResult{"other": {Status: 404}}, nil
+	})
+	if err == nil {
+		t.Fatal("expected key mismatch with status 404 to fail")
+	}
+}
+
 // --- runner.go ---
 
 type fakeRunner struct {
