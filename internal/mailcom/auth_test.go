@@ -75,10 +75,18 @@ func TestCookieJarDomainPathSecureAndExpiry(t *testing.T) {
 		t.Fatalf("Secure cookie leaked over http: %q", h3)
 	}
 
-	// 子路径匹配
+	// RFC 6265 路径边界匹配：匹配精确路径与子路径，不得误匹配 /loginapp/subpage
+	subExact, _ := url.Parse("https://auth.mail.com/loginapp/sub")
+	if h := jar.Header(subExact); !strings.Contains(h, "scoped=xyz") {
+		t.Fatalf("expected scoped cookie on exact sub path, got %q", h)
+	}
 	sub, _ := url.Parse("https://auth.mail.com/loginapp/sub/page")
 	if h4 := jar.Header(sub); !strings.Contains(h4, "scoped=xyz") {
 		t.Fatalf("expected scoped cookie on sub path, got %q", h4)
+	}
+	subPrefixCollision, _ := url.Parse("https://auth.mail.com/loginapp/subpage")
+	if h5 := jar.Header(subPrefixCollision); strings.Contains(h5, "scoped=xyz") {
+		t.Fatalf("cookie /loginapp/sub must not match /loginapp/subpage, got %q", h5)
 	}
 }
 

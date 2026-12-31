@@ -210,7 +210,7 @@ func pollDeviceToken(
 			continue
 		}
 
-		detail := body.ErrorDesc
+		detail := body.ErrorDescription
 		if detail == "" {
 			detail = body.Error
 		}

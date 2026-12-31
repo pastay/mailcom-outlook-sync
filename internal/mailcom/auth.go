@@ -89,7 +89,7 @@ func isExactHTTPSOrigin(u *url.URL, expectedHost string) bool {
 	return strings.EqualFold(u.Hostname(), expectedHost)
 }
 
-// --- 自定义 CookieJar（对齐 src/mailcom-auth.mjs 行为与安全过滤） ---
+// --- 自定义 CookieJar（对齐 src/mailcom-auth.mjs 行为与 RFC 6265 路径边界匹配） ---
 
 type storedCookie struct {
 	name     string
@@ -106,6 +106,16 @@ type CookieJar struct {
 
 func NewCookieJar() *CookieJar {
 	return &CookieJar{cookies: make(map[string]storedCookie)}
+}
+
+func cookiePathMatch(reqPath, cookiePath string) bool {
+	if reqPath == cookiePath {
+		return true
+	}
+	if !strings.HasPrefix(reqPath, cookiePath) {
+		return false
+	}
+	return strings.HasSuffix(cookiePath, "/") || reqPath[len(cookiePath)] == '/'
 }
 
 func (j *CookieJar) Header(target *url.URL) string {
@@ -133,7 +143,7 @@ func (j *CookieJar) Header(target *url.URL) string {
 		if !hostOK {
 			continue
 		}
-		if !strings.HasPrefix(path, c.path) {
+		if !cookiePathMatch(path, c.path) {
 			continue
 		}
 		if c.secure && !isHTTPS {

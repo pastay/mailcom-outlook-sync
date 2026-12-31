@@ -111,6 +111,40 @@ func TestIDNormalizationAndValidation(t *testing.T) {
 			}
 		}
 	}
+	for _, bad := range []string{"/Folder/", "../../Folder/"} {
+		if _, err := NormalizeFolderID(bad); err == nil {
+			t.Fatalf("expected ValidationError for folder %q", bad)
+		}
+	}
+	for _, bad := range []string{"/Attachment/", "../../Attachment/"} {
+		if _, err := NormalizeAttachmentID(bad); err == nil {
+			t.Fatalf("expected ValidationError for attachment %q", bad)
+		}
+	}
+}
+
+func TestFlexInt64ParsingAndNonFiniteRejection(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want FlexInt64
+	}{
+		{`1700000000123`, 1700000000123},
+		{`"1700000000123"`, 1700000000123},
+		{`"42.0"`, 42},
+		{`""`, 0},
+		{`null`, 0},
+	} {
+		var got FlexInt64
+		if err := json.Unmarshal([]byte(tc.raw), &got); err != nil || got != tc.want {
+			t.Errorf("Unmarshal(%s): got=%d err=%v, want=%d", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{`"NaN"`, `"Inf"`, `"-Inf"`, `"+Inf"`, `"Infinity"`, `"-Infinity"`} {
+		var got FlexInt64
+		if err := json.Unmarshal([]byte(bad), &got); err == nil {
+			t.Errorf("Unmarshal(%s): expected error for non-finite number, got %d", bad, got)
+		}
+	}
 }
 
 // --- sse.go ---
@@ -480,7 +514,7 @@ func TestAllEndpointsHeadersAndPayloads(t *testing.T) {
 
 	// 3. ListByFolder + FlexInt64 + ID fallback from mailURI
 	tagsAll := true
-	msgs, err := c.ListByFolder("/Folder/INBOX", ListMailOptions{Amount: 50, TagsShowAll: &tagsAll})
+	msgs, err := c.ListByFolder(ctx, "/Folder/INBOX", ListMailOptions{Amount: 50, TagsShowAll: &tagsAll})
 	if err != nil || len(msgs.Mail) != 1 || msgs.Mail[0].ID() != "m1" || msgs.Mail[0].TimestampMs() != 1700000000123 {
 		t.Fatalf("ListByFolder: %+v %v", msgs, err)
 	}

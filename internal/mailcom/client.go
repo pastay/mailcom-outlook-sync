@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -95,6 +96,9 @@ func (v *FlexInt64) UnmarshalJSON(data []byte) error {
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("invalid non-finite number: %q", s)
 	}
 	*v = FlexInt64(int64(f))
 	return nil

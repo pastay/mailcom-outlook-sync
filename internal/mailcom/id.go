@@ -9,11 +9,11 @@ import (
 
 var (
 	mailIDPathRe         = regexp.MustCompile(`(?:^|/)Mail/([^/?#]+)`)
-	mailIDPrefixRe       = regexp.MustCompile(`^(?:\.\./)*Mail/`)
+	mailIDPrefixRe       = regexp.MustCompile(`^(?:\.\./|/)*Mail/`)
 	attachmentIDPathRe   = regexp.MustCompile(`(?:^|/)Attachment/([^/?#]+)`)
-	attachmentIDPrefixRe = regexp.MustCompile(`^(?:\.\./)*Attachment/`)
+	attachmentIDPrefixRe = regexp.MustCompile(`^(?:\.\./|/)*Attachment/`)
 	folderIDPathRe       = regexp.MustCompile(`(?:^|/)Folder/([^/?#]+)`)
-	folderIDPrefixRe     = regexp.MustCompile(`^(?:\.\./)*Folder/`)
+	folderIDPrefixRe     = regexp.MustCompile(`^(?:\.\./|/)*Folder/`)
 )
 
 func normalizeID(input, label string, pathRe, prefixRe *regexp.Regexp) (string, error) {
