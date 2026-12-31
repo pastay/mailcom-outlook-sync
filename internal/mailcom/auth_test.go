@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMailHTTPSAllowlist(t *testing.T) {
@@ -41,7 +42,10 @@ func TestMailHTTPSAllowlist(t *testing.T) {
 }
 
 func TestCookieJarDomainPathSecureAndExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	jar := NewCookieJar()
+	jar.now = func() time.Time { return now }
+
 	src, _ := url.Parse("https://auth.mail.com/loginapp/oauth2")
 	resp := &http.Response{
 		Header: http.Header{
@@ -52,15 +56,32 @@ func TestCookieJarDomainPathSecureAndExpiry(t *testing.T) {
 				"evil=no; Domain=evil.com; Path=/",
 				"temp=gone; Path=/",
 				"temp=; Path=/; Max-Age=0",
+				"exp_del=live; Path=/",
+				"exp_del=dead; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+				"exp_future=ok; Path=/; Expires=Thu, 31-Dec-2026 12:05:00 GMT",
+				"maxage_wins=keep; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=600",
+				"maxage_zero_wins=drop; Path=/; Expires=Thu, 31 Dec 2026 13:00:00 GMT; Max-Age=0",
 			},
 		},
 	}
 	jar.Absorb(resp, src)
 
-	// 同源 HTTPS：应携带 hostonly 与 shared，不含 scoped/evil/temp
+	// 同源 HTTPS：应携带 hostonly、shared、exp_future、maxage_wins，不含 scoped/evil/temp/exp_del/maxage_zero_wins
 	h1 := jar.Header(src)
-	if h1 != "hostonly=1; shared=abc" {
+	if h1 != "exp_future=ok; hostonly=1; maxage_wins=keep; shared=abc" {
 		t.Fatalf("unexpected header for auth.mail.com: %q", h1)
+	}
+
+	// 推进时钟超过 exp_future (5m) 但未超 maxage_wins (10m)
+	now = now.Add(6 * time.Minute)
+	if hExp := jar.Header(src); hExp != "hostonly=1; maxage_wins=keep; shared=abc" {
+		t.Fatalf("expected exp_future expired after 6m, got %q", hExp)
+	}
+
+	// 推进时钟超过 maxage_wins (10m)
+	now = now.Add(5 * time.Minute)
+	if hExp2 := jar.Header(src); hExp2 != "hostonly=1; shared=abc" {
+		t.Fatalf("expected maxage_wins expired after 11m, got %q", hExp2)
 	}
 
 	// 同父域其他子域：只带 shared，不带 hostonly

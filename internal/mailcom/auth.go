@@ -89,23 +89,35 @@ func isExactHTTPSOrigin(u *url.URL, expectedHost string) bool {
 	return strings.EqualFold(u.Hostname(), expectedHost)
 }
 
-// --- 自定义 CookieJar（对齐 src/mailcom-auth.mjs 行为与 RFC 6265 路径边界匹配） ---
+// --- 自定义 CookieJar（对齐 src/mailcom-auth.mjs 行为与 RFC 6265 路径边界/过期匹配） ---
 
 type storedCookie struct {
-	name     string
-	value    string
-	domain   string
-	path     string
-	hostOnly bool
-	secure   bool
+	name      string
+	value     string
+	domain    string
+	path      string
+	hostOnly  bool
+	secure    bool
+	expiresAt time.Time // 零值表示会话级 Cookie
 }
 
 type CookieJar struct {
 	cookies map[string]storedCookie
+	now     func() time.Time
 }
 
 func NewCookieJar() *CookieJar {
-	return &CookieJar{cookies: make(map[string]storedCookie)}
+	return &CookieJar{
+		cookies: make(map[string]storedCookie),
+		now:     time.Now,
+	}
+}
+
+func (j *CookieJar) nowTime() time.Time {
+	if j.now != nil {
+		return j.now()
+	}
+	return time.Now()
 }
 
 func cookiePathMatch(reqPath, cookiePath string) bool {
@@ -118,6 +130,27 @@ func cookiePathMatch(reqPath, cookiePath string) bool {
 	return strings.HasSuffix(cookiePath, "/") || reqPath[len(cookiePath)] == '/'
 }
 
+func parseCookieExpires(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		return t, true
+	}
+	for _, layout := range []string{
+		"Mon, 02-Jan-2006 15:04:05 MST",
+		"Mon, 02-Jan-06 15:04:05 MST",
+		"Mon, 2-Jan-2006 15:04:05 MST",
+		"Mon, 2-Jan-06 15:04:05 MST",
+		time.RFC1123Z,
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func (j *CookieJar) Header(target *url.URL) string {
 	if target == nil || len(j.cookies) == 0 {
 		return ""
@@ -128,6 +161,7 @@ func (j *CookieJar) Header(target *url.URL) string {
 		path = "/"
 	}
 	isHTTPS := target.Scheme == "https"
+	now := j.nowTime()
 
 	keys := make([]string, 0, len(j.cookies))
 	for k := range j.cookies {
@@ -138,6 +172,9 @@ func (j *CookieJar) Header(target *url.URL) string {
 	pairs := make([]string, 0, len(keys))
 	for _, k := range keys {
 		c := j.cookies[k]
+		if !c.expiresAt.IsZero() && !now.Before(c.expiresAt) {
+			continue
+		}
 		hostOK := c.hostOnly && host == c.domain ||
 			(!c.hostOnly && (host == c.domain || strings.HasSuffix(host, "."+c.domain)))
 		if !hostOK {
@@ -166,6 +203,7 @@ func (j *CookieJar) Absorb(resp *http.Response, requestURL *url.URL) {
 		return
 	}
 	sourceHost := strings.ToLower(source.Hostname())
+	now := j.nowTime()
 
 	for _, raw := range resp.Header.Values("Set-Cookie") {
 		segments := strings.Split(raw, ";")
@@ -181,11 +219,14 @@ func (j *CookieJar) Absorb(resp *http.Response, requestURL *url.URL) {
 		value := first[eq+1:]
 
 		var (
-			hasDomain bool
-			domain    string
-			path      string
-			secure    bool
-			expired   bool
+			hasDomain  bool
+			domain     string
+			path       string
+			secure     bool
+			hasMaxAge  bool
+			maxAge     int
+			hasExpires bool
+			expiresAt  time.Time
 		)
 		for _, part := range segments[1:] {
 			part = strings.TrimSpace(part)
@@ -212,8 +253,14 @@ func (j *CookieJar) Absorb(resp *http.Response, requestURL *url.URL) {
 			case "secure":
 				secure = true
 			case "max-age":
-				if age, err := strconv.Atoi(attrVal); err == nil && age <= 0 {
-					expired = true
+				if age, err := strconv.Atoi(attrVal); err == nil {
+					hasMaxAge = true
+					maxAge = age
+				}
+			case "expires":
+				if parsed, ok := parseCookieExpires(attrVal); ok {
+					hasExpires = true
+					expiresAt = parsed
 				}
 			}
 		}
@@ -233,18 +280,38 @@ func (j *CookieJar) Absorb(resp *http.Response, requestURL *url.URL) {
 			path = defaultCookiePath(source.Path)
 		}
 
+		// 按 RFC 6265：Max-Age 优先级高于 Expires
+		var (
+			expired     bool
+			finalExpiry time.Time
+		)
+		if hasMaxAge {
+			if maxAge <= 0 {
+				expired = true
+			} else {
+				finalExpiry = now.Add(time.Duration(maxAge) * time.Second)
+			}
+		} else if hasExpires {
+			if !expiresAt.After(now) {
+				expired = true
+			} else {
+				finalExpiry = expiresAt
+			}
+		}
+
 		key := name + "\x00" + domain + "\x00" + path
 		if expired || value == "" {
 			delete(j.cookies, key)
 			continue
 		}
 		j.cookies[key] = storedCookie{
-			name:     name,
-			value:    value,
-			domain:   domain,
-			path:     path,
-			hostOnly: hostOnly,
-			secure:   secure,
+			name:      name,
+			value:     value,
+			domain:    domain,
+			path:      path,
+			hostOnly:  hostOnly,
+			secure:    secure,
+			expiresAt: finalExpiry,
 		}
 	}
 }

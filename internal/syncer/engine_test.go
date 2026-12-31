@@ -213,7 +213,7 @@ func newTestDeps(t *testing.T) (*Engine, *fakeMailcom, *fakeGraph, *state.Store,
 	t.Helper()
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	cfg := &config.Config{
-		Version:                  "0.6.1",
+		Version:                  "0.6.2",
 		StatePath:                statePath,
 		MailcomEmail:             "me@mail.com",
 		OutlookFolderName:        "mailcom",
@@ -389,6 +389,56 @@ func TestSyncFromMailcomPersistsBeforeAttachmentFailure(t *testing.T) {
 	}
 	if len(gc.created) != 1 {
 		t.Fatalf("expected no duplicate creation on retry, got created=%d", len(gc.created))
+	}
+}
+
+func TestSyncFromMailcomAdvancesCursorForPriorSuccessOnAttachmentFailure(t *testing.T) {
+	eng, mc, gc, store, cfg := newTestDeps(t)
+	if err := eng.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	store.SetLastPollAt(1_700_000_000_000)
+
+	// 列表按 INTERNALDATE desc 返回，引擎逆序处理：先处理较旧的 m-ok (无附件，成功)，再处理较新的 m-fail (附件上传失败)
+	gc.addAttErr = errors.New("graph 503")
+	mc.byFolder["INBOX"] = []mailcom.MailMessage{
+		{
+			Attribute:  mailcom.MailAttribute{MailIdentifier: "m-fail", InternalDate: 1_700_000_020_000},
+			MailHeader: mailcom.MailHeader{Subject: "Newer with att"},
+			Attachments: mailcom.MailAttachments{
+				Attachment: []mailcom.MailAttachment{
+					{AttachmentURI: "att-1", Filename: "a.txt", EstimatedSize: 2},
+				},
+			},
+		},
+		{
+			Attribute:  mailcom.MailAttribute{MailIdentifier: "m-ok", InternalDate: 1_700_000_010_000},
+			MailHeader: mailcom.MailHeader{Subject: "Older no att"},
+		},
+	}
+
+	if err := eng.RunCycle(context.Background()); err == nil || !strings.Contains(err.Error(), "graph 503") {
+		t.Fatalf("expected graph 503 error, got %v", err)
+	}
+
+	// 前置成功邮件 m-ok 的游标应推进并落盘，同时失败邮件 m-fail 自身已入库但未推进其时间戳
+	if got := store.GetLastPollAtForKind("inbox"); got != 1_700_000_010_000 {
+		t.Fatalf("expected inbox cursor advanced to 1700000010000, got %d", got)
+	}
+	if got := store.GetLastPollAt(); got != 1_700_000_010_000 {
+		t.Fatalf("expected global cursor advanced to 1700000010000, got %d", got)
+	}
+	if !store.Has("m-ok") || !store.Has("m-fail") {
+		t.Fatalf("expected both messages recorded in state")
+	}
+
+	diskStore := state.NewStore(cfg.StatePath)
+	if _, err := diskStore.Load(); err != nil {
+		t.Fatalf("reload disk state: %v", err)
+	}
+	if diskStore.GetLastPollAtForKind("inbox") != 1_700_000_010_000 || diskStore.GetLastPollAt() != 1_700_000_010_000 {
+		t.Fatalf("expected advanced cursors persisted on disk, got inbox=%d global=%d",
+			diskStore.GetLastPollAtForKind("inbox"), diskStore.GetLastPollAt())
 	}
 }
 
@@ -954,7 +1004,7 @@ func TestRunnerAlertsRecoveryFolderRefreshAndGracefulShutdown(t *testing.T) {
 	})}
 
 	cfg := &config.Config{
-		Version:              "0.6.1",
+		Version:              "0.6.2",
 		SyncInterval:         15 * time.Second,
 		IncludeCustomFolders: true,
 		AlertWebhookURL:      "https://hooks.example.com/alert",
@@ -1011,7 +1061,7 @@ func TestRunnerSyncCycleFailedLogsGraphErrorCode(t *testing.T) {
 	defer cancel()
 
 	cfg := &config.Config{
-		Version:      "0.6.1",
+		Version:      "0.6.2",
 		SyncInterval: 15 * time.Second,
 	}
 	fr := &fakeRunner{

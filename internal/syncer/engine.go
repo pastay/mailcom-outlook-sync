@@ -820,10 +820,17 @@ func (e *Engine) safePermanentDeleteOnMailcom(ctx context.Context, mailcomID str
 	return err
 }
 
-func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[string]struct{}) (bool, error) {
+func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[string]struct{}) (dirty bool, err error) {
 	globalMaxSeen := e.store.GetLastPollAt()
-	dirty := false
 	tagsAll := true
+
+	// 退出时（含中途报错提前返回）统一推进全局游标，既保留前置成功邮件进度，又避免污染同轮后续未初始化目录的基线。
+	defer func() {
+		if globalMaxSeen > e.store.GetLastPollAt() {
+			e.store.SetLastPollAt(globalMaxSeen)
+			dirty = true
+		}
+	}()
 
 	for _, source := range e.monitoredSources {
 		kindPollAt := e.store.GetLastPollAtForKind(source.kind)
@@ -966,8 +973,11 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 				attCount++
 			}
 
+			// 每封邮件完整同步（含附件）后即时推进目录游标，避免后续邮件报错丢弃前面已成功邮件的进度。
 			if msgTime > kindMaxSeen {
 				kindMaxSeen = msgTime
+				e.store.SetLastPollAtForKind(source.kind, kindMaxSeen)
+				dirty = true
 			}
 			if msgTime > globalMaxSeen {
 				globalMaxSeen = msgTime
@@ -979,17 +989,8 @@ func (e *Engine) syncFromMailcom(ctx context.Context, outlookChangedIDs map[stri
 				"attachmentsSkipped", attSkipped,
 			)
 		}
-
-		if kindMaxSeen > kindPollAt {
-			e.store.SetLastPollAtForKind(source.kind, kindMaxSeen)
-			dirty = true
-		}
 	}
 
-	if globalMaxSeen > e.store.GetLastPollAt() {
-		e.store.SetLastPollAt(globalMaxSeen)
-		dirty = true
-	}
 	return dirty, nil
 }
 
