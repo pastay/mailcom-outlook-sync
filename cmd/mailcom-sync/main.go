@@ -14,8 +14,7 @@ import (
 )
 
 func main() {
-	// 确保所有新创建的会话/状态文件默认仅属主可读写（等价 process.umask(0o077)）
-	syscall.Umask(0o077)
+	applyUmask()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

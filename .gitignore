@@ -2,7 +2,7 @@ data/
 .env
 *.log
 .DS_Store
-mailcom-sync
+/mailcom-sync
 HANDOFF.md
 AGENT.md
 AGENTS.md
