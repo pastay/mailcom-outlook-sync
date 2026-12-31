@@ -1,0 +1,92 @@
+name: Release Binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet and run tests (with race detector)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Resolve version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-${SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static binaries
+        env:
+          CGO_ENABLED: "0"
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist
+          targets=(
+            "linux amd64 mailcom-sync-linux-amd64"
+            "linux arm64 mailcom-sync-linux-arm64"
+            "darwin amd64 mailcom-sync-darwin-amd64"
+            "darwin arm64 mailcom-sync-darwin-arm64"
+            "windows amd64 mailcom-sync-windows-amd64.exe"
+          )
+          for target in "${targets[@]}"; do
+            read -r goos goarch out <<< "$target"
+            echo "Building ${out} (${goos}/${goarch})..."
+            GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath \
+              -ldflags="-s -w -X mailcom-outlook-sync/internal/config.Version=${APP_VERSION}" \
+              -o "dist/${out}" ./cmd/mailcom-sync
+          done
+          (cd dist && sha256sum mailcom-sync-* > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mailcom-sync-binaries-${{ steps.ver.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --generate-notes
+          fi

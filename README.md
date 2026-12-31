@@ -70,6 +70,48 @@ docker compose up -d
 docker compose logs -f --tail 30
 ```
 
+### Binary Usage (Without Docker)
+
+Prebuilt binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/pastay/mailcom-outlook-sync/releases) with each version tag (plus `SHA256SUMS.txt`).
+
+```bash
+# 1) Download and verify (example: Linux amd64)
+curl -fLO https://github.com/pastay/mailcom-outlook-sync/releases/latest/download/mailcom-sync-linux-amd64
+chmod +x mailcom-sync-linux-amd64
+
+# 2) Prepare data directory and .env (same format as Docker)
+mkdir -p data && chmod 700 data
+cp .env.example data/.env && chmod 600 data/.env
+# Edit data/.env and set MAILCOM_EMAIL and OUTLOOK_CLIENT_ID
+
+# 3) One-time authorization
+DATA_DIR=./data ./mailcom-sync-linux-amd64 setup mailcom browser
+DATA_DIR=./data ./mailcom-sync-linux-amd64 setup outlook
+
+# 4) Run directly
+DATA_DIR=./data ./mailcom-sync-linux-amd64 run
+```
+
+For background execution on Linux, run it under `systemd` (example `/etc/systemd/system/mailcom-sync.service`):
+
+```ini
+[Unit]
+Description=mailcom-outlook-sync
+After=network-online.target
+
+[Service]
+Type=simple
+User=mailcom
+WorkingDirectory=/var/lib/mailcom-sync
+Environment=DATA_DIR=/var/lib/mailcom-sync/data
+ExecStart=/usr/local/bin/mailcom-sync run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ### Sending Mail
 
 1. Create and save a message in `mailcom/Drafts` (messages stay unsent there).
@@ -176,6 +218,48 @@ docker run --rm -it --env-file .env -v ./data:/data \
 ```bash
 docker compose up -d
 docker compose logs -f --tail 30
+```
+
+### 二进制直接运行（无需 Docker）
+
+每次发布版本标签时，[GitHub Releases](https://github.com/pastay/mailcom-outlook-sync/releases) 会自动提供 Linux、macOS 与 Windows 的静态二进制文件（附带 `SHA256SUMS.txt` 校验文件）。
+
+```bash
+# 1) 下载并赋予执行权限（以 Linux amd64 为例）
+curl -fLO https://github.com/pastay/mailcom-outlook-sync/releases/latest/download/mailcom-sync-linux-amd64
+chmod +x mailcom-sync-linux-amd64
+
+# 2) 准备数据目录与 .env（格式与 Docker 一致）
+mkdir -p data && chmod 700 data
+cp .env.example data/.env && chmod 600 data/.env
+# 编辑 data/.env，填写 MAILCOM_EMAIL 与 OUTLOOK_CLIENT_ID
+
+# 3) 一次性双端授权
+DATA_DIR=./data ./mailcom-sync-linux-amd64 setup mailcom browser
+DATA_DIR=./data ./mailcom-sync-linux-amd64 setup outlook
+
+# 4) 直接启动
+DATA_DIR=./data ./mailcom-sync-linux-amd64 run
+```
+
+如需在 Linux 后台常驻运行，可配合 `systemd` 托管（参考 `/etc/systemd/system/mailcom-sync.service`）：
+
+```ini
+[Unit]
+Description=mailcom-outlook-sync
+After=network-online.target
+
+[Service]
+Type=simple
+User=mailcom
+WorkingDirectory=/var/lib/mailcom-sync
+Environment=DATA_DIR=/var/lib/mailcom-sync/data
+ExecStart=/usr/local/bin/mailcom-sync run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
 ```
 
 ### 发件方法
