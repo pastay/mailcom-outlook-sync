@@ -18,7 +18,7 @@ import (
 const DefaultDataDir = "/data"
 
 // Version 使用 var 以便构建时通过 -ldflags "-X mailcom-outlook-sync/internal/config.Version=..." 注入。
-var Version = "0.6.0"
+var Version = "0.6.1"
 
 var emailRegex = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
 
